@@ -220,10 +220,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push verified & scanned ${{ matrix.service }} image to GHCR
-        shell: bash
-        env:
-          META_TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          while IFS= read -r tag; do
-            [ -n "$tag" ] && docker push "$tag"
-          done <<< "$META_TAGS"
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
