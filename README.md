@@ -108,7 +108,7 @@ GitHub Actions (`.github/workflows/ci.yml`) is ordered strictly by the **Fail-Fa
    - **~8s:** `poetry run pytest -q` (self-contained unit tests for data contract, API lifespan, idempotency, and quality-gate tamper protection)
 2. **`quality-gate` (Cloud Runner — `ubuntu-24.04`, `needs: checks`):**
    - Wakes up **only after `checks` passes 100%**.
-   - **~4s (Fail-Fast Data Checks, when DVC/MinIO remote secrets `MINIO_DVC_ENDPOINT`, `MINIO_DVC_USER`, `MINIO_DVC_PASSWORD` are set — or on a private `self-hosted` runner):** Pulls snapshots from MinIO (`poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv`) and enforces the shared `schema.py` contract (`poetry run model-validate data/raw/fraud_train.csv` and `fraud_test.csv --no-target`).
+   - **~4s (Fail-Fast Data Checks, when DVC/MinIO remote secrets `MINIO_DVC_ENDPOINT`, `MINIO_DVC_USER`, `MINIO_DVC_PASSWORD` are set — or on a private `self-hosted` runner):** Verifies every DVC-tracked file in the commit exists in MinIO (`poetry run dvc status --cloud`), pulls snapshots (`poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv`), and enforces the shared `schema.py` contract (`poetry run model-validate data/raw/fraud_train.csv` and `fraud_test.csv --no-target`).
    - **Heavy Retraining (only when data is valid):** Runs `poetry run dvc repro --force` with the branch's code and config.
    - **Tamper-Resistant Quality Gate:** Extracts the trusted baseline `reports/metrics.json` directly from `origin/main` and runs `python -m fraud_detection.compare_metrics` enforcing fixed policy constants in `compare_metrics.py`:
      - `MAX_F1_DROP = 0.01`

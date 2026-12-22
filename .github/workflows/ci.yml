@@ -85,15 +85,30 @@ jobs:
             echo "No cloud DVC/MinIO remote secrets configured; skipping pull/retrain and running quality gate on tracked reports/metrics.json."
           fi
 
-      - name: Pull the training snapshot
+      - name: Configure DVC remote endpoint
         if: steps.dvc_remote.outputs.enabled == 'true'
         env:
           MINIO_DVC_ENDPOINT: ${{ secrets.MINIO_DVC_ENDPOINT }}
+        run: poetry run dvc remote modify --local storage endpointurl "$MINIO_DVC_ENDPOINT"
+
+      - name: Every DVC file of this commit is in the remote
+        if: steps.dvc_remote.outputs.enabled == 'true'
+        env:
           AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_DVC_USER }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_DVC_PASSWORD }}
         run: |
-          poetry run dvc remote modify --local storage endpointurl "$MINIO_DVC_ENDPOINT"
-          poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv
+          poetry run dvc status --cloud | tee dvc-status.txt
+          if grep -q "missing:" dvc-status.txt; then
+            echo "::error::some DVC files of this commit were never pushed"
+            exit 1
+          fi
+
+      - name: Pull the training snapshot
+        if: steps.dvc_remote.outputs.enabled == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_DVC_USER }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_DVC_PASSWORD }}
+        run: poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv
 
       - name: Snapshot meets the data contract
         if: steps.dvc_remote.outputs.enabled == 'true'
