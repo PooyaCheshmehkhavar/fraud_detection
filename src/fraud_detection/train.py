@@ -167,7 +167,11 @@ def train_from_config(config_path: Path, run_name_override: str | None = None) -
         submission_created = True
 
     # Log to MLflow (artifacts go to MinIO via MLflow server artifact proxy)
-    tracking_enabled = bool(tracking_cfg.get("enabled", True))
+    tracking_env = os.getenv("MLFLOW_TRACKING_ENABLED")
+    if tracking_env is not None:
+        tracking_enabled = tracking_env.strip().lower() in {"1", "true", "yes"}
+    else:
+        tracking_enabled = bool(tracking_cfg.get("enabled", True))
     run_id = None
     if tracking_enabled:
         tracking_uri = os.getenv(

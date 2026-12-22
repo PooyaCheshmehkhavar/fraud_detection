@@ -11,8 +11,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Fail-Fast Stage 1: Cheap cloud runner — lock, lint, format (<2s), then unit tests (~8s)
   checks:
-    name: lint and tests
+    name: lint and unit tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -37,28 +38,38 @@ jobs:
       - name: Ruff format
         run: poetry run ruff format --check src tests
 
-      - name: Tests
+      - name: Unit tests
         run: poetry run pytest -q
 
+  # Fail-Fast Stage 2: Team self-hosted runner — wakes up ONLY after `checks` passes.
+  # Verifies MinIO snapshot availability and data contract (~4s) BEFORE heavy retraining.
   quality-gate:
-    name: model quality gate
-    runs-on: ubuntu-24.04
+    name: data validation, retrain & quality gate
+    runs-on: self-hosted
     needs: checks
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up Python 3.15
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.15"
-
-      - name: Install Poetry
-        run: pip install "poetry==2.3.3"
-
       - name: Install the project
         run: poetry install --no-interaction
+
+      - name: Pull the training snapshot
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_DVC_USER }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_DVC_PASSWORD }}
+        run: poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv
+
+      - name: Snapshot meets the data contract
+        run: |
+          poetry run model-validate data/raw/fraud_train.csv
+          poetry run model-validate data/raw/fraud_test.csv --no-target
+
+      - name: Retrain with this branch's code and config
+        env:
+          MLFLOW_TRACKING_ENABLED: "false"
+        run: poetry run dvc repro --force
 
       - name: Extract trusted baseline metrics from base branch
         shell: bash

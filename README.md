@@ -17,9 +17,12 @@ This repository is structured to reflect each stage of moving an ML system into 
 2. **Data & Pipeline Versioning (DVC + MinIO S3)** (`dvc.yaml`, `dvc.lock`, `data/raw/*.dvc`, `minio/`)
    - Versioned raw datasets (`fraud_train.csv`, `fraud_test.csv`) with DVC backed by a MinIO S3 remote (`s3://dvc-store/orders-project`) using least-privilege IAM policies.
    - Locked pipeline inputs, code, parameters, and metrics (`reports/metrics.json`) for deterministic reproduction via `dvc repro`.
-3. **Data Validation & Contract Enforcement** (`src/fraud_detection/pipeline.py`, `src/fraud_detection/schemas.py`)
-   - **Pre-training data validation (`validate_data`):** Runs before preprocessing and training to verify file existence, non-empty datasets, presence and non-nullability of the `Class` target column, strict binary target values `[0, 1]`, and exact feature-column schema alignment between `fraud_train.csv` and `fraud_test.csv` (emitting `validation_report.json` and halting the pipeline on any violation).
-   - **Inference input validation:** Strict Pydantic v2 request validation (`extra="forbid"`, `allow_inf_nan=False`, `Amount >= 0`) rejects malformed, out-of-schema, or `NaN`/`Inf` payloads before they reach the model.
+3. **One Data Contract, Three Checkpoints** (`src/fraud_detection/schema.py`, `validate.py`, `schemas.py`, `pipeline.py`)
+   - All feature names (`Time`, `V1`–`V28`, `Amount`), allowed binary labels (`{0, 1}`), and valid numeric bounds (`RANGES`) live in a single source of truth: `src/fraud_detection/schema.py`.
+   - That exact same contract is enforced at **three independent checkpoints**:
+     1. **FastAPI serving (`schemas.py`):** Every `/predict` and `/predict/batch` request validates fields against `schema.RANGES` (`extra="forbid"`, `allow_inf_nan=False`).
+     2. **CI model job (`poetry run model-validate`):** Pulls snapshots from MinIO via DVC and validates `fraud_train.csv` and `fraud_test.csv` before triggering retraining.
+     3. **Monthly Airflow pipeline (`validate_data`):** Validates every fresh batch inside `DockerOperator` before `preprocess` and `train` can run.
 4. **Experiment Tracking & Artifact Storage (MLflow + PostgreSQL + MinIO)** (`Dockerfile.mlflow`, `docker-compose.yaml`)
    - Dedicated PostgreSQL backend store (`mlflow-postgres`) for experiment metadata and MinIO (`s3://mlflow-artifacts`) for model & report artifacts behind the MLflow server artifact proxy.
    - Automatic logging of flattened YAML configs, dataset statistics, Git SHA, DVC data MD5, validation metrics (`f1_fraud`, `recall_fraud`, `precision_fraud`, `f1_weighted`, `roc_auc`, `pr_auc`, confusion matrix), `model.joblib`, and `classification_report.txt`.
@@ -96,18 +99,18 @@ The `fraud-api` service (`src/fraud_detection/api.py`) exposes both low-latency 
 
 ---
 
-## CI & Tamper-Resistant Quality Gate
+## Fail-Fast CI & Tamper-Resistant Quality Gate
 
-GitHub Actions (`.github/workflows/ci.yml`) runs two sequential jobs on every `push` and `pull_request` to `main`:
+GitHub Actions (`.github/workflows/ci.yml`) is ordered strictly by the **Fail-Fast principle** across two sequential jobs on every `push` and `pull_request` to `main`:
 
-1. **`checks`:**
-   - `poetry check --lock`
-   - `poetry run ruff check src tests`
-   - `poetry run ruff format --check src tests`
-   - `poetry run pytest -q` (self-contained API, lifespan, idempotency, and quality-gate tests)
-2. **`quality-gate` (`needs: checks`):**
-   - Extracts the trusted baseline `reports/metrics.json` directly from `origin/main`.
-   - Runs `python -m fraud_detection.compare_metrics` enforcing fixed policy constants in `compare_metrics.py`:
+1. **`checks` (Cheap Cloud Runner — `ubuntu-24.04`):**
+   - **< 2s:** `poetry check --lock` -> `poetry run ruff check src tests` -> `poetry run ruff format --check src tests`
+   - **~8s:** `poetry run pytest -q` (self-contained unit tests for data contract, API lifespan, idempotency, and quality-gate tamper protection)
+2. **`quality-gate` (Dedicated Team Runner — `self-hosted`, `needs: checks`):**
+   - Wakes up **only after `checks` passes 100%**.
+   - **~4s (Fail-Fast Data Checks):** Pulls snapshots from MinIO (`poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv`) and enforces the shared `schema.py` contract (`poetry run model-validate data/raw/fraud_train.csv` and `fraud_test.csv --no-target`).
+   - **Heavy Retraining (only when data is valid):** Runs `poetry run dvc repro --force` with the branch's code and config.
+   - **Tamper-Resistant Quality Gate:** Extracts the trusted baseline `reports/metrics.json` directly from `origin/main` and runs `python -m fraud_detection.compare_metrics` enforcing fixed policy constants in `compare_metrics.py`:
      - `MAX_F1_DROP = 0.01`
      - `MIN_F1_FRAUD = 0.70`
      - `MIN_RECALL_FRAUD = 0.70`
@@ -164,15 +167,18 @@ fraud_detection/
 │   ├── metrics.json               # Tracked validation metrics (baseline for CI gate)
 │   └── classification_report.txt  # Validation classification report
 ├── src/fraud_detection/
+│   ├── schema.py                  # Single-source data contract (features, classes, RANGES)
+│   ├── validate.py                # Shared validator & `model-validate` CLI
 │   ├── preprocessing.py           # Leak-free train_only IQR filtering & splits
 │   ├── model.py                   # Scikit-learn pipeline factory
 │   ├── train.py                   # DVC + MLflow training entrypoint
 │   ├── pipeline.py                # Modular stage CLI used by Airflow & FastAPI
 │   ├── api.py                     # FastAPI app (lifespan, inference, /pipeline/run)
 │   ├── idempotency.py             # Multi-worker SQLite WAL Idempotency-Key store
-│   ├── schemas.py                 # Pydantic v2 request/response schemas
+│   ├── schemas.py                 # Pydantic v2 schemas backed by schema.RANGES
 │   └── compare_metrics.py         # Tamper-resistant CI metric comparison gate
 ├── tests/
+│   ├── test_validate.py           # Data contract tests across CLI, Airflow, and FastAPI
 │   ├── test_api.py                # Lifespan, inference, pipeline & idempotency tests
 │   └── test_compare_metrics.py    # Quality gate & config tamper-protection tests
 ├── Dockerfile.mlflow

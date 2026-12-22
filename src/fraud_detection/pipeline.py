@@ -37,6 +37,7 @@ from sklearn.metrics import (
 
 from fraud_detection.model import build_model
 from fraud_detection.preprocessing import prepare_splits
+from fraud_detection.validate import validate_csv
 
 
 def _load_cfg(config_path: Path) -> dict[str, Any]:
@@ -71,38 +72,20 @@ def cmd_validate(cfg: dict[str, Any], work_dir: Path) -> None:
     test_path = Path(test_path_raw) if test_path_raw else None
     target_col = str(data_cfg.get("target_column", "Class"))
 
-    if not train_path.exists():
-        raise FileNotFoundError(f"Training dataset not found: {train_path}")
-
-    train_df = pd.read_csv(train_path)
-    if train_df.empty:
-        raise ValueError("Training dataset is empty.")
-    if target_col not in train_df.columns:
-        raise ValueError(f"Target column {target_col!r} missing from {train_path}.")
-    if train_df[target_col].isna().any():
-        raise ValueError(f"Target column {target_col!r} contains null values.")
-
-    classes = sorted(set(train_df[target_col].dropna().astype(int).tolist()))
-    if classes != [0, 1]:
-        raise ValueError(f"Expected binary target classes [0, 1], found {classes}.")
-
-    feature_cols = [c for c in train_df.columns if c != target_col]
+    train_report = validate_csv(train_path, require_target=True, target_column=target_col)
     report: dict[str, Any] = {
         "status": "valid",
         "train_path": str(train_path),
-        "train_rows": len(train_df),
-        "num_features": len(feature_cols),
-        "fraud_count": int((train_df[target_col] == 1).sum()),
-        "null_cells_train": int(train_df.isna().sum().sum()),
+        "train_rows": train_report["rows"],
+        "num_features": train_report["num_features"],
+        "fraud_count": train_report["fraud_count"],
+        "null_cells_train": train_report["null_cells"],
     }
 
     if test_path and test_path.exists():
-        test_df = pd.read_csv(test_path)
-        missing_cols = [c for c in feature_cols if c not in test_df.columns]
-        if missing_cols:
-            raise ValueError(f"Test dataset is missing feature columns: {missing_cols}")
+        test_report = validate_csv(test_path, require_target=False, target_column=target_col)
         report["test_path"] = str(test_path)
-        report["test_rows"] = len(test_df)
+        report["test_rows"] = test_report["rows"]
 
     work_dir.mkdir(parents=True, exist_ok=True)
     out = work_dir / "validation_report.json"

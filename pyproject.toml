@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 model-train = "fraud_detection.train:main"
+model-validate = "fraud_detection.validate:main"
 
 [tool.poetry]
 packages = [

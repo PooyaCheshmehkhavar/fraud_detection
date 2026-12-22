@@ -6,42 +6,49 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fraud_detection.schema import RANGES
+
+
+def _bounded(col: str) -> Any:
+    low, high = RANGES[col]
+    return Field(..., ge=low, le=high, allow_inf_nan=False)
+
 
 class TransactionFeatures(BaseModel):
-    """30 credit-card transaction features matching fraud_train.csv / fraud_test.csv."""
+    """30 credit-card transaction features constrained by the shared schema.py contract."""
 
     model_config = ConfigDict(extra="forbid")
 
-    Time: float = Field(..., allow_inf_nan=False)
-    V1: float = Field(..., allow_inf_nan=False)
-    V2: float = Field(..., allow_inf_nan=False)
-    V3: float = Field(..., allow_inf_nan=False)
-    V4: float = Field(..., allow_inf_nan=False)
-    V5: float = Field(..., allow_inf_nan=False)
-    V6: float = Field(..., allow_inf_nan=False)
-    V7: float = Field(..., allow_inf_nan=False)
-    V8: float = Field(..., allow_inf_nan=False)
-    V9: float = Field(..., allow_inf_nan=False)
-    V10: float = Field(..., allow_inf_nan=False)
-    V11: float = Field(..., allow_inf_nan=False)
-    V12: float = Field(..., allow_inf_nan=False)
-    V13: float = Field(..., allow_inf_nan=False)
-    V14: float = Field(..., allow_inf_nan=False)
-    V15: float = Field(..., allow_inf_nan=False)
-    V16: float = Field(..., allow_inf_nan=False)
-    V17: float = Field(..., allow_inf_nan=False)
-    V18: float = Field(..., allow_inf_nan=False)
-    V19: float = Field(..., allow_inf_nan=False)
-    V20: float = Field(..., allow_inf_nan=False)
-    V21: float = Field(..., allow_inf_nan=False)
-    V22: float = Field(..., allow_inf_nan=False)
-    V23: float = Field(..., allow_inf_nan=False)
-    V24: float = Field(..., allow_inf_nan=False)
-    V25: float = Field(..., allow_inf_nan=False)
-    V26: float = Field(..., allow_inf_nan=False)
-    V27: float = Field(..., allow_inf_nan=False)
-    V28: float = Field(..., allow_inf_nan=False)
-    Amount: float = Field(..., ge=0.0, allow_inf_nan=False)
+    Time: float = _bounded("Time")
+    V1: float = _bounded("V1")
+    V2: float = _bounded("V2")
+    V3: float = _bounded("V3")
+    V4: float = _bounded("V4")
+    V5: float = _bounded("V5")
+    V6: float = _bounded("V6")
+    V7: float = _bounded("V7")
+    V8: float = _bounded("V8")
+    V9: float = _bounded("V9")
+    V10: float = _bounded("V10")
+    V11: float = _bounded("V11")
+    V12: float = _bounded("V12")
+    V13: float = _bounded("V13")
+    V14: float = _bounded("V14")
+    V15: float = _bounded("V15")
+    V16: float = _bounded("V16")
+    V17: float = _bounded("V17")
+    V18: float = _bounded("V18")
+    V19: float = _bounded("V19")
+    V20: float = _bounded("V20")
+    V21: float = _bounded("V21")
+    V22: float = _bounded("V22")
+    V23: float = _bounded("V23")
+    V24: float = _bounded("V24")
+    V25: float = _bounded("V25")
+    V26: float = _bounded("V26")
+    V27: float = _bounded("V27")
+    V28: float = _bounded("V28")
+    Amount: float = _bounded("Amount")
 
 
 class PredictionItem(BaseModel):
