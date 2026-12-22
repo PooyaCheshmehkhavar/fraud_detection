@@ -1,4 +1,4 @@
-FROM ghcr.io/mlflow/mlflow:v3.16.1
+FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -6,6 +6,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MLFLOW_DISABLE_TELEMETRY=true
 
 WORKDIR /app
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && pip install --no-cache-dir \
+        "mlflow-skinny>=3.16.1" \
+        "pandas>=2.2,<4.0" \
+        "numpy>=2.0,<3.0" \
+        "scikit-learn>=1.6,<2.0" \
+        "joblib>=1.4,<2.0" \
+        "pyyaml>=6.0.2,<7.0"
+
 COPY configs/ configs/
 COPY data/ data/
 COPY src/ src/
