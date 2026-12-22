@@ -1,0 +1,19 @@
+FROM ghcr.io/mlflow/mlflow:v3.16.1
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    MLFLOW_DISABLE_TELEMETRY=true
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir "fastapi>=0.115,<1.0" "uvicorn[standard]>=0.30,<1.0"
+
+COPY configs/ configs/
+COPY data/ data/
+COPY models/ models/
+COPY src/ src/
+
+EXPOSE 8000
+
+CMD ["uvicorn", "fraud_detection.api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
