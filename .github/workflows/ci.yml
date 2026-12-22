@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: lint and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Install Poetry
+        run: pip install "poetry==2.3.3"
+
+      - name: Lock file matches pyproject.toml
+        run: poetry check --lock
+
+      - name: Install the project
+        run: poetry install --no-interaction
+
+      - name: Ruff lint
+        run: poetry run ruff check src tests
+
+      - name: Ruff format
+        run: poetry run ruff format --check src tests
+
+      - name: Tests
+        run: poetry run pytest -q
+
+  quality-gate:
+    name: model quality gate
+    runs-on: ubuntu-24.04
+    needs: checks
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Install Poetry
+        run: pip install "poetry==2.3.3"
+
+      - name: Install the project
+        run: poetry install --no-interaction
+
+      - name: Extract trusted baseline metrics from base branch
+        shell: bash
+        run: |
+          BASE_REF="${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD' }}"
+          if git cat-file -e "${BASE_REF}:reports/metrics.json" 2>/dev/null; then
+            git show "${BASE_REF}:reports/metrics.json" > /tmp/baseline_metrics.json
+          else
+            cp reports/metrics.json /tmp/baseline_metrics.json
+          fi
+
+      - name: Run quality gate (compare_metrics)
+        run: |
+          poetry run python -m fraud_detection.compare_metrics \
+            --baseline /tmp/baseline_metrics.json \
+            --candidate reports/metrics.json \
+            --config configs/train.yaml
