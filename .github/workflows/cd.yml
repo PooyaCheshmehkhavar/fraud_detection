@@ -1,0 +1,223 @@
+name: CD
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # Runs in parallel with `prediction-service` as soon as a PR is merged into `main`
+  training-service:
+    name: training service (build, run & push)
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.ref }}
+
+      - name: Compute image tags
+        id: meta
+        shell: bash
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "image=${REGISTRY}/${OWNER}/fraud-detection-pipeline" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build training service image
+        run: |
+          docker build \
+            -f Dockerfile.pipeline \
+            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}" \
+            -t "${{ steps.meta.outputs.image }}:latest" \
+            .
+
+      - name: Run training service smoke pipeline inside container
+        run: |
+          mkdir -p /tmp/cd-train-work
+          docker run --rm \
+            -v /tmp/cd-train-work:/work \
+            -e MLFLOW_TRACKING_ENABLED=false \
+            "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}" \
+            python -c "
+          import json, pathlib, subprocess, sys
+          import numpy as np, pandas as pd, yaml
+          from fraud_detection.schema import FEATURE_COLUMNS, TARGET_COLUMN
+
+          rng = np.random.default_rng(42)
+          n_legit, n_fraud = 80, 20
+          data = {}
+          for col in FEATURE_COLUMNS:
+              if col == 'Time':
+                  data[col] = rng.uniform(100, 100000, size=n_legit + n_fraud)
+              elif col == 'Amount':
+                  data[col] = rng.uniform(1.0, 500.0, size=n_legit + n_fraud)
+              else:
+                  legit = rng.normal(0.0, 1.0, size=n_legit)
+                  fraud = rng.normal(2.5 if col in ('V1', 'V2', 'V3') else 0.0, 1.0, size=n_fraud)
+                  data[col] = np.concatenate([legit, fraud])
+
+          train_df = pd.DataFrame(data)
+          train_df[TARGET_COLUMN] = np.array([0] * n_legit + [1] * n_fraud, dtype=int)
+          train_csv = pathlib.Path('/work/train.csv')
+          test_csv = pathlib.Path('/work/test.csv')
+          train_df.to_csv(train_csv, index=False)
+          train_df[list(FEATURE_COLUMNS)].head(10).to_csv(test_csv, index=False)
+
+          cfg = yaml.safe_load(pathlib.Path('/app/configs/train.yaml').read_text(encoding='utf-8'))
+          cfg['data']['train_path'] = str(train_csv)
+          cfg['data']['test_path'] = str(test_csv)
+          cfg['tracking']['enabled'] = False
+          cfg_path = pathlib.Path('/work/train.yaml')
+          cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8')
+
+          for stage in ('validate', 'preprocess', 'train', 'evaluate', 'predict'):
+              subprocess.run(
+                  [sys.executable, '-m', 'fraud_detection.pipeline', stage, '--config', str(cfg_path), '--work-dir', '/work/run'],
+                  check=True,
+              )
+
+          metrics = json.loads(pathlib.Path('/work/run/metrics.json').read_text(encoding='utf-8'))['metrics']
+          assert pathlib.Path('/work/run/model.joblib').is_file()
+          assert pathlib.Path('/work/run/submission.csv').is_file()
+          print('CD training service verified:', json.dumps(metrics))
+          "
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push training service image to GHCR
+        run: |
+          docker push "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}"
+          docker push "${{ steps.meta.outputs.image }}:latest"
+
+  # Runs in parallel with `training-service` as soon as a PR is merged into `main`
+  prediction-service:
+    name: prediction service (build, run & push)
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout merged commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.ref }}
+
+      - name: Compute image tags
+        id: meta
+        shell: bash
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "image=${REGISTRY}/${OWNER}/fraud-detection-api" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build prediction service image
+        run: |
+          docker build \
+            -f Dockerfile.api \
+            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}" \
+            -t "${{ steps.meta.outputs.image }}:latest" \
+            .
+
+      - name: Prepare smoke model artifact for serving verification
+        run: |
+          mkdir -p /tmp/cd-serve-models /tmp/cd-serve-state
+          docker run --rm \
+            -v /tmp/cd-serve-models:/models-out \
+            "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}" \
+            python -c "
+          import joblib, numpy as np, pandas as pd
+          from fraud_detection.model import build_model
+          from fraud_detection.schema import FEATURE_COLUMNS, TARGET_COLUMN
+
+          rng = np.random.default_rng(7)
+          n = 60
+          X = pd.DataFrame({
+              c: (rng.uniform(1, 500, size=n) if c in ('Time', 'Amount') else rng.normal(0, 1, size=n))
+              for c in FEATURE_COLUMNS
+          })
+          y = np.array([0] * 45 + [1] * 15, dtype=int)
+          X.loc[45:, 'V1'] += 3.0
+          pipe = build_model({'type': 'svc', 'params': {'C': 1.0, 'kernel': 'linear', 'random_state': 42}})
+          pipe.fit(X, y)
+          joblib.dump({
+              'pipeline': pipe,
+              'feature_columns': list(FEATURE_COLUMNS),
+              'target_column': TARGET_COLUMN,
+              'config': {'model': {'type': 'svc'}},
+          }, '/models-out/model.joblib')
+          print('Prepared smoke model.joblib')
+          "
+
+      - name: Start prediction service container (4 workers) and verify endpoints
+        run: |
+          docker run -d --name fraud-api-cd \
+            -p 127.0.0.1:8000:8000 \
+            -v /tmp/cd-serve-models:/app/models:ro \
+            -v /tmp/cd-serve-state:/api-state \
+            -e FRAUD_MODEL_PATH=/app/models/model.joblib \
+            -e FRAUD_IDEMPOTENCY_DB=/api-state/idempotency.db \
+            -e FRAUD_RUNS_DIR=/api-state/runs \
+            "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}"
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/ready | grep -q '"ready"'; then
+              echo "Prediction service is ready!"
+              break
+            fi
+            sleep 1
+          done
+
+          curl -sf http://127.0.0.1:8000/health
+          echo ""
+          curl -sf http://127.0.0.1:8000/ready | grep -q '"ready"'
+
+          PAYLOAD='{"Time":1000,"V1":0.1,"V2":-0.2,"V3":0.3,"V4":0.0,"V5":0.0,"V6":0.0,"V7":0.0,"V8":0.0,"V9":0.0,"V10":0.0,"V11":0.0,"V12":0.0,"V13":0.0,"V14":0.0,"V15":0.0,"V16":0.0,"V17":0.0,"V18":0.0,"V19":0.0,"V20":0.0,"V21":0.0,"V22":0.0,"V23":0.0,"V24":0.0,"V25":0.0,"V26":0.0,"V27":0.0,"V28":0.0,"Amount":42.5}'
+
+          curl -sf -X POST http://127.0.0.1:8000/predict \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: cd-smoke-1' \
+            -d "$PAYLOAD" | grep -q '"prediction"'
+
+          curl -sf -i -X POST http://127.0.0.1:8000/predict \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: cd-smoke-1' \
+            -d "$PAYLOAD" | grep -qi 'x-idempotency-replayed: true'
+
+          echo "CD prediction service verified (health, ready, predict, idempotency replay)!"
+
+      - name: Stop prediction service container
+        if: always()
+        run: |
+          docker logs fraud-api-cd || true
+          docker rm -f fraud-api-cd || true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push prediction service image to GHCR
+        run: |
+          docker push "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}"
+          docker push "${{ steps.meta.outputs.image }}:latest"

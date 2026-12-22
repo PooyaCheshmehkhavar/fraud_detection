@@ -144,14 +144,14 @@ class ModelRegistryState:
             if hasattr(self.pipeline, "predict_proba"):
                 try:
                     probs = np.asarray(self.pipeline.predict_proba(df)[:, 1], dtype=float)
-                except AttributeError, NotImplementedError, ValueError:
+                except (AttributeError, NotImplementedError, ValueError):
                     probs = None
 
             scores: np.ndarray | None = None
             if hasattr(self.pipeline, "decision_function"):
                 try:
                     scores = np.asarray(self.pipeline.decision_function(df), dtype=float)
-                except AttributeError, NotImplementedError, ValueError:
+                except (AttributeError, NotImplementedError, ValueError):
                     scores = None
 
             items: list[PredictionItem] = []

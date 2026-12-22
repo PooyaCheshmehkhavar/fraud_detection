@@ -50,7 +50,7 @@ def _read_dvc_md5(data_path: Path) -> str | None:
         outs = content.get("outs") or []
         if outs and isinstance(outs[0], dict):
             return outs[0].get("md5")
-    except OSError, yaml.YAMLError, AttributeError:
+    except (OSError, yaml.YAMLError, AttributeError):
         return None
     return None
 
@@ -63,7 +63,7 @@ def _get_git_commit() -> str | None:
             text=True,
         )
         return out.strip()
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return None
 
 

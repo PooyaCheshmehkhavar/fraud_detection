@@ -39,7 +39,7 @@ dev = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py315"
+target-version = "py311"
 extend-exclude = ["dags"]
 
 [tool.ruff.lint.isort]
