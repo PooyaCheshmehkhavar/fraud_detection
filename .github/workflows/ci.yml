@@ -41,32 +41,68 @@ jobs:
       - name: Unit tests
         run: poetry run pytest -q
 
-  # Fail-Fast Stage 2: Team self-hosted runner — wakes up ONLY after `checks` passes.
-  # Verifies MinIO snapshot availability and data contract (~4s) BEFORE heavy retraining.
+  # Fail-Fast Stage 2: Wakes up ONLY after `checks` passes.
+  # Runs on GitHub's ubuntu-24.04 cloud runner so checks complete immediately without an
+  # always-on personal self-hosted runner. When a cloud-reachable MinIO/S3 DVC remote is
+  # configured via repo secrets (MINIO_DVC_ENDPOINT, MINIO_DVC_USER, MINIO_DVC_PASSWORD),
+  # it pulls snapshots, validates the data contract (~4s), and retrains before the gate.
+  # Otherwise it skips the remote pull/retrain steps and still enforces the tamper-resistant
+  # quality gate against the base branch's trusted metrics.
+  # (To run against a private LAN MinIO, switch `runs-on` back to `self-hosted`.)
   quality-gate:
     name: data validation, retrain & quality gate
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     needs: checks
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - name: Set up Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Install Poetry
+        run: pip install "poetry==2.3.3"
+
       - name: Install the project
         run: poetry install --no-interaction
 
-      - name: Pull the training snapshot
+      - name: Check DVC/MinIO remote availability
+        id: dvc_remote
+        shell: bash
         env:
+          MINIO_DVC_ENDPOINT: ${{ secrets.MINIO_DVC_ENDPOINT }}
+          MINIO_DVC_USER: ${{ secrets.MINIO_DVC_USER }}
+          MINIO_DVC_PASSWORD: ${{ secrets.MINIO_DVC_PASSWORD }}
+        run: |
+          if [ -n "$MINIO_DVC_ENDPOINT" ] && [ -n "$MINIO_DVC_USER" ] && [ -n "$MINIO_DVC_PASSWORD" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "DVC/MinIO remote configured; running full pull, data validation, and retrain."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No cloud DVC/MinIO remote secrets configured; skipping pull/retrain and running quality gate on tracked reports/metrics.json."
+          fi
+
+      - name: Pull the training snapshot
+        if: steps.dvc_remote.outputs.enabled == 'true'
+        env:
+          MINIO_DVC_ENDPOINT: ${{ secrets.MINIO_DVC_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_DVC_USER }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_DVC_PASSWORD }}
-        run: poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv
+        run: |
+          poetry run dvc remote modify --local storage endpointurl "$MINIO_DVC_ENDPOINT"
+          poetry run dvc pull data/raw/fraud_train.csv data/raw/fraud_test.csv
 
       - name: Snapshot meets the data contract
+        if: steps.dvc_remote.outputs.enabled == 'true'
         run: |
           poetry run model-validate data/raw/fraud_train.csv
           poetry run model-validate data/raw/fraud_test.csv --no-target
 
       - name: Retrain with this branch's code and config
+        if: steps.dvc_remote.outputs.enabled == 'true'
         env:
           MLFLOW_TRACKING_ENABLED: "false"
         run: poetry run dvc repro --force
