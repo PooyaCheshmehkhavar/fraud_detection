@@ -17,14 +17,17 @@ This repository is structured to reflect each stage of moving an ML system into 
 2. **Data & Pipeline Versioning (DVC + MinIO S3)** (`dvc.yaml`, `dvc.lock`, `data/raw/*.dvc`, `minio/`)
    - Versioned raw datasets (`fraud_train.csv`, `fraud_test.csv`) with DVC backed by a MinIO S3 remote (`s3://dvc-store/orders-project`) using least-privilege IAM policies.
    - Locked pipeline inputs, code, parameters, and metrics (`reports/metrics.json`) for deterministic reproduction via `dvc repro`.
-3. **Experiment Tracking & Artifact Storage (MLflow + PostgreSQL + MinIO)** (`Dockerfile.mlflow`, `docker-compose.yaml`)
+3. **Data Validation & Contract Enforcement** (`src/fraud_detection/pipeline.py`, `src/fraud_detection/schemas.py`)
+   - **Pre-training data validation (`validate_data`):** Runs before preprocessing and training to verify file existence, non-empty datasets, presence and non-nullability of the `Class` target column, strict binary target values `[0, 1]`, and exact feature-column schema alignment between `fraud_train.csv` and `fraud_test.csv` (emitting `validation_report.json` and halting the pipeline on any violation).
+   - **Inference input validation:** Strict Pydantic v2 request validation (`extra="forbid"`, `allow_inf_nan=False`, `Amount >= 0`) rejects malformed, out-of-schema, or `NaN`/`Inf` payloads before they reach the model.
+4. **Experiment Tracking & Artifact Storage (MLflow + PostgreSQL + MinIO)** (`Dockerfile.mlflow`, `docker-compose.yaml`)
    - Dedicated PostgreSQL backend store (`mlflow-postgres`) for experiment metadata and MinIO (`s3://mlflow-artifacts`) for model & report artifacts behind the MLflow server artifact proxy.
    - Automatic logging of flattened YAML configs, dataset statistics, Git SHA, DVC data MD5, validation metrics (`f1_fraud`, `recall_fraud`, `precision_fraud`, `f1_weighted`, `roc_auc`, `pr_auc`, confusion matrix), `model.joblib`, and `classification_report.txt`.
-4. **Automated Training & Evaluation Orchestration (Airflow 3 + MLflow)** (`dags/fraud_detection_pipeline.py`, `Dockerfile.pipeline`)
-   - Fully automated, scheduled, container-isolated training, evaluation, quality-gating, and batch inference lifecycle.
-5. **Production Serving & Idempotent Pipeline API (FastAPI + Uvicorn)** (`src/fraud_detection/api.py`, `idempotency.py`, `Dockerfile.api`)
+5. **Automated Training & Evaluation Orchestration (Airflow 3 + MLflow)** (`dags/fraud_detection_pipeline.py`, `Dockerfile.pipeline`)
+   - Fully automated, scheduled, container-isolated validation, training, evaluation, quality-gating, and batch inference lifecycle.
+6. **Production Serving & Idempotent Pipeline API (FastAPI + Uvicorn)** (`src/fraud_detection/api.py`, `idempotency.py`, `Dockerfile.api`)
    - Multi-worker (`--workers 4`) FastAPI service with full `lifespan` startup/shutdown management, live/batch inference, single-request pipeline execution, and SQLite WAL `Idempotency-Key` guarantees.
-6. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `src/fraud_detection/compare_metrics.py`)
+7. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `src/fraud_detection/compare_metrics.py`)
    - Automated Poetry lock validation, Ruff lint/format checks, self-contained `pytest` suite, and a baseline-vs-candidate model quality gate.
 
 ---
@@ -64,6 +67,7 @@ Cron Schedule (2nd of every month, 03:00 UTC, max_active_runs=1)
 
 ### What Is Specifically Automated
 - **Scheduled Retraining & Concurrency Control:** Runs automatically on the 2nd of every month at `03:00 UTC` via `CronTriggerTimetable`, capped at `max_active_runs=1`, with automatic retries (`retries=2`, `retry_delay=5m`) and `execution_timeout=20m`.
+- **Automated Pre-Training Data Validation:** The first containerized stage (`validate_data`) checks dataset presence, non-emptiness, target column (`Class`) integrity and null-freeness, strict binary labels `[0, 1]`, and feature-column alignment between train and test exports—blocking bad data from ever reaching `preprocess` or `train`.
 - **Environment Isolation via `DockerOperator`:** Every ML stage (`validate`, `preprocess`, `train`, `evaluate`, `predict`) executes in its own ephemeral container built from `Dockerfile.pipeline`, isolating ML library dependencies from Airflow's runtime.
 - **Zero DataFrames in XCom:** Intermediate splits, `model.joblib`, metrics, and predictions are stored on a shared Docker volume (`pipeline-data`) under a per-run directory; only small file paths and summary metadata pass through XCom.
 - **Automated MLflow Tracking:** The `evaluate` stage connects directly to `http://mlflow:5000` over the internal Docker network, tagging every run with `orchestrator=airflow` and `airflow-<run_id>`, and uploading the config, trained model, and classification report to MinIO via MLflow.
