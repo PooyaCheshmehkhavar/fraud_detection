@@ -10,7 +10,6 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade pip setuptools wheel \
     && pip install --no-cache-dir \
         "mlflow-skinny>=3.16.1" \
         "pandas>=2.2,<4.0" \
@@ -19,7 +18,9 @@ RUN apt-get update \
         "joblib>=1.4,<2.0" \
         "pyyaml>=6.0.2,<7.0" \
         "fastapi>=0.135,<1.0" \
-        "uvicorn>=0.34,<1.0"
+        "uvicorn>=0.34,<1.0" \
+    && pip uninstall -y pip setuptools wheel \
+    && rm -rf /usr/local/lib/python3.12/ensurepip /root/.cache
 
 COPY configs/ configs/
 COPY data/ data/

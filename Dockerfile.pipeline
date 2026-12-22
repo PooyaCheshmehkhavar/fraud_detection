@@ -10,14 +10,15 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade pip setuptools wheel \
     && pip install --no-cache-dir \
         "mlflow-skinny>=3.16.1" \
         "pandas>=2.2,<4.0" \
         "numpy>=2.0,<3.0" \
         "scikit-learn>=1.6,<2.0" \
         "joblib>=1.4,<2.0" \
-        "pyyaml>=6.0.2,<7.0"
+        "pyyaml>=6.0.2,<7.0" \
+    && pip uninstall -y pip setuptools wheel \
+    && rm -rf /usr/local/lib/python3.12/ensurepip /root/.cache
 
 COPY configs/ configs/
 COPY data/ data/
