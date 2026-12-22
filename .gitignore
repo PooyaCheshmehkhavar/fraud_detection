@@ -1,0 +1,32 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# DVC local credentials & cache
+.dvc/config.local
+.dvc/cache/
+.dvc/tmp/
+
+# Large data & generated artifacts (tracked by DVC or runtime)
+data/raw/fraud_train.csv
+data/raw/fraud_test.csv
+models/model.joblib
+reports/submission.csv
+reports/api_idempotency.db
+reports/api_idempotency.db-shm
+reports/api_idempotency.db-wal
+reports/api_runs/
+
+# Tutorial / scratch files
+dags/hello_pipeline.py
+.DS_Store

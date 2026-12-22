@@ -1,0 +1,14 @@
+stages:
+  train:
+    cmd: poetry run model-train --config configs/train.yaml
+    deps:
+      - data/raw/fraud_train.csv
+      - data/raw/fraud_test.csv
+      - configs/train.yaml
+      - src/fraud_detection
+    outs:
+      - models/model.joblib
+      - reports/submission.csv
+    metrics:
+      - reports/metrics.json:
+          cache: false

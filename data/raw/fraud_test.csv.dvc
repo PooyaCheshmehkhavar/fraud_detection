@@ -1,0 +1,5 @@
+outs:
+- md5: c0849ae81434281ec233c5b6decebb8d
+  size: 1392979
+  hash: md5
+  path: fraud_test.csv

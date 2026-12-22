@@ -1,0 +1,35 @@
+tracking:
+  enabled: true
+  uri: http://127.0.0.1:5001
+  experiment: fraud-detection
+  run_name: svc-linear-baseline
+
+data:
+  train_path: data/raw/fraud_train.csv
+  test_path: data/raw/fraud_test.csv
+  target_column: Class
+  val_size: 0.2
+  random_state: 42
+  stratify: true
+
+preprocessing:
+  outlier_removal:
+    enabled: true
+    iqr_multiplier: 1.5
+    # "full" matches the original notebook; "train_only" avoids validation leakage
+    scope: train_only
+  scaling:
+    enabled: false
+
+model:
+  # Supported: svc, logistic_regression, random_forest
+  type: svc
+  params:
+    C: 2.610958931093996
+    kernel: linear
+
+outputs:
+  model_path: models/model.joblib
+  metrics_path: reports/metrics.json
+  report_path: reports/classification_report.txt
+  submission_path: reports/submission.csv

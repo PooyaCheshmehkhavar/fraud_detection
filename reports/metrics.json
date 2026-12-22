@@ -1,0 +1,24 @@
+{
+  "metrics": {
+    "f1_weighted": 0.9938135624390281,
+    "f1_fraud": 0.9367088607594937,
+    "precision_fraud": 0.8809523809523809,
+    "recall_fraud": 1.0,
+    "accuracy": 0.9936224489795918,
+    "tn": 1484.0,
+    "fp": 10.0,
+    "fn": 0.0,
+    "tp": 74.0,
+    "roc_auc": 0.9999005029125512,
+    "pr_auc": 0.9979045598972563
+  },
+  "dataset": {
+    "raw_rows": 7840,
+    "raw_fraud_count": 369,
+    "train_rows": 2581,
+    "train_fraud_count": 295,
+    "val_rows": 1568,
+    "val_fraud_count": 74,
+    "num_features": 30
+  }
+}

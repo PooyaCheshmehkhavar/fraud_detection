@@ -1,0 +1,49 @@
+[project]
+name = "fraud-detection"
+version = "0.1.0"
+description = "End-to-end MLOps pipeline for credit card fraud detection — from notebook to production."
+authors = [
+    { name = "PooyaCheshmehkhavar", email = "pooyacj5040@gmail.com" },
+]
+requires-python = ">=3.15,<3.16"
+dependencies = [
+    "dvc[s3] (==3.67.1)",
+    "mlflow-skinny (==3.16.1)",
+    "pandas (>=3.1.2,<4.0.0)",
+    "numpy (>=2.5.5,<3.0.0)",
+    "scikit-learn (>=1.10.0,<2.0.0)",
+    "joblib (>=1.6.0,<2.0.0)",
+    "pyyaml (>=6.0.5,<7.0.0)",
+    "fastapi (==0.142.2)",
+    "uvicorn (==0.54.0)",
+]
+
+[project.scripts]
+model-train = "fraud_detection.train:main"
+
+[tool.poetry]
+packages = [
+    { include = "fraud_detection", from = "src" },
+]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "ruff (>=0.17.8,<0.18.0)",
+    "pytest (>=9.2.0,<10.0.0)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+extend-exclude = ["dags"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["fraud_detection"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
