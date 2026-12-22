@@ -1,10 +1,9 @@
 name: CD
 
 on:
-  pull_request:
-    types: [closed]
-    branches: [main]
-  workflow_dispatch:
+  push:
+    tags:
+      - "v*.*.*"
 
 permissions:
   contents: read
@@ -18,9 +17,8 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  build-and-deploy:
-    name: ${{ matrix.service }} service (build, verify & push)
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+  build-scan-and-push:
+    name: ${{ matrix.service }} service (build, verify, scan & push)
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -33,35 +31,52 @@ jobs:
             image_suffix: fraud-detection-api
             dockerfile: Dockerfile.api
     steps:
-      - name: Checkout merged commit
+      - name: Checkout tagged release
         uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.ref }}
 
-      - name: Set image name and tag in GITHUB_ENV
+      - name: Set IMAGE_NAME in GITHUB_ENV
         shell: bash
         run: |
           OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "IMAGE_NAME=${REGISTRY}/${OWNER}/${{ matrix.image_suffix }}" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Generate SemVer, SHA tags and OCI labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+
+      - name: Set IMAGE_TAG and IMAGE_REF in GITHUB_ENV
+        shell: bash
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          IMAGE_REF=$(printf '%s\n' "$META_TAGS" | head -n 1)
+          IMAGE_TAG="${IMAGE_REF##*:}"
           {
-            echo "IMAGE_NAME=${REGISTRY}/${OWNER}/${{ matrix.image_suffix }}"
-            echo "IMAGE_TAG=sha-${SHORT_SHA}"
+            echo "IMAGE_TAG=${IMAGE_TAG}"
+            echo "IMAGE_REF=${IMAGE_REF}"
           } >> "$GITHUB_ENV"
 
-      - name: Authenticate to GitHub Container Registry with GITHUB_TOKEN
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Build ${{ matrix.service }} service image
-        run: |
-          docker build \
-            -f "${{ matrix.dockerfile }}" \
-            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
-            -t "${IMAGE_NAME}:latest" \
-            .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
 
       - name: Verify training service inside container
         if: matrix.service == 'training'
@@ -70,7 +85,7 @@ jobs:
           docker run --rm \
             -v /tmp/cd-train-work:/work \
             -e MLFLOW_TRACKING_ENABLED=false \
-            "${IMAGE_NAME}:${IMAGE_TAG}" \
+            "${IMAGE_REF}" \
             python -c "
           import json, pathlib, subprocess, sys
           import numpy as np, pandas as pd, yaml
@@ -121,7 +136,7 @@ jobs:
           mkdir -p /tmp/cd-serve-models /tmp/cd-serve-state
           docker run --rm \
             -v /tmp/cd-serve-models:/models-out \
-            "${IMAGE_NAME}:${IMAGE_TAG}" \
+            "${IMAGE_REF}" \
             python -c "
           import joblib, numpy as np, pandas as pd
           from fraud_detection.model import build_model
@@ -153,7 +168,7 @@ jobs:
             -e FRAUD_MODEL_PATH=/app/models/model.joblib \
             -e FRAUD_IDEMPOTENCY_DB=/api-state/idempotency.db \
             -e FRAUD_RUNS_DIR=/api-state/runs \
-            "${IMAGE_NAME}:${IMAGE_TAG}"
+            "${IMAGE_REF}"
 
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8000/ready | grep -q '"ready"'; then
@@ -187,7 +202,28 @@ jobs:
           docker logs fraud-api-cd || true
           docker rm -f fraud-api-cd || true
 
-      - name: Push ${{ matrix.service }} service image to GHCR
+      - name: Scan ${{ matrix.service }} image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_REF }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Authenticate to GitHub Container Registry with GITHUB_TOKEN
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified & scanned ${{ matrix.service }} image to GHCR
+        shell: bash
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
-          docker push "${IMAGE_NAME}:latest"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "$META_TAGS"
