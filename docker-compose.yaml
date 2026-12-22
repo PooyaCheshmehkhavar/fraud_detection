@@ -1,0 +1,182 @@
+# docker-compose.yaml
+name: minio-playground
+
+x-airflow: &airflow
+  image: ghcr.io/qregistry/standard/apache/airflow:3.3.2-python3.12
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/airflow
+    AIRFLOW_CONN_MINIO_LANDING: '{"conn_type": "aws", "login": "${MINIO_PIPELINE_USER}", "password": "${MINIO_PIPELINE_PASSWORD}", "extra": {"endpoint_url": "http://minio:9000"}}'
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - airflow-logs:/opt/airflow/logs
+    - pipeline-data:/pipeline-data
+    - /var/run/docker.sock:/var/run/docker.sock
+  group_add:
+    - ${DOCKER_GID:?set DOCKER_GID in .env}
+  depends_on: &airflow-depends
+    airflow-db:
+      condition: service_healthy
+
+services:
+  minio:
+    image: ghcr.io/qregistry/standard/minio/minio:latest@sha256:52dfd5c0bbd38d3219f2058c7af216d9f9a27a994b7b5baad09bbd38866015ff
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mc:
+    image: ghcr.io/qregistry/standard/minio/mc:latest@sha256:bdfae21c72b19fae5a005c56dddba25a873d75fac3dda60f55aea7e417382cbe
+    profiles: ["tools"]
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    container_name: mlflow
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - --artifacts-destination
+      - s3://mlflow-artifacts
+      - --allowed-hosts
+      - localhost:5001,127.0.0.1:5001,mlflow:5000
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_MLFLOW_USER:?set MINIO_MLFLOW_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_MLFLOW_PASSWORD:?set MINIO_MLFLOW_PASSWORD}
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "127.0.0.1:5001:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    container_name: mlflow-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-db:
+    image: ghcr.io/qregistry/standard/postgres:16-alpine@sha256:428f48e250303765f62fdfcf2df623cb4f5bb27fafda6b26e9cb17e53bf8019b
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set AIRFLOW_DB_PASSWORD in .env}
+    volumes:
+      - airflow-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow
+    user: "0:0"
+    entrypoint: ["bash", "-c"]
+    command:
+      - chown 50000:0 /pipeline-data /opt/airflow/logs && su airflow -s /bin/bash -c "airflow db migrate"
+    profiles: ["init"]
+
+  airflow-apiserver:
+    <<: *airflow
+    command: api-server
+    ports:
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on:
+      <<: *airflow-depends
+      airflow-apiserver:
+        condition: service_healthy
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: dag-processor
+
+  airflow-triggerer:
+    <<: *airflow
+    command: triggerer
+
+  fraud-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: fraud-detection-api:latest
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      FRAUD_MODEL_PATH: /app/models/model.joblib
+      FRAUD_IDEMPOTENCY_DB: /api-state/idempotency.db
+      FRAUD_RUNS_DIR: /api-state/runs
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - fraud-api-state:/api-state
+    depends_on:
+      mlflow:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  minio-data:
+  postgres-data:
+  airflow-db-data:
+  airflow-logs:
+  pipeline-data:
+  fraud-api-state:

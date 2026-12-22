@@ -1,0 +1,11 @@
+FROM ghcr.io/mlflow/mlflow:v3.16.1
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    MLFLOW_DISABLE_TELEMETRY=true
+
+WORKDIR /app
+COPY configs/ configs/
+COPY data/ data/
+COPY src/ src/
