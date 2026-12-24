@@ -29,9 +29,12 @@ This repository is structured to reflect each stage of moving an ML system into 
 5. **Automated Training & Evaluation Orchestration (Airflow 3 + MLflow)** (`dags/fraud_detection_pipeline.py`, `Dockerfile.pipeline`)
    - Fully automated, scheduled, container-isolated validation, training, evaluation, quality-gating, and batch inference lifecycle.
 6. **Production Serving & Idempotent Pipeline API (FastAPI + Uvicorn)** (`src/fraud_detection/api.py`, `idempotency.py`, `Dockerfile.api`)
-   - Multi-worker (`--workers 4`) FastAPI service with full `lifespan` startup/shutdown management, live/batch inference, single-request pipeline execution, and SQLite WAL `Idempotency-Key` guarantees.
-7. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `src/fraud_detection/compare_metrics.py`)
-   - Automated Poetry lock validation, Ruff lint/format checks, self-contained `pytest` suite, and a baseline-vs-candidate model quality gate.
+   - FastAPI service with full `lifespan` startup/shutdown management, live/batch inference, single-request pipeline execution, SQLite WAL `Idempotency-Key` guarantees, and MLflow Model Registry `@champion` loading via `MLFLOW_MODEL_URI`.
+7. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `.github/workflows/cd.yml`, `src/fraud_detection/compare_metrics.py`)
+   - Automated Poetry lock validation, Ruff lint/format checks, self-contained `pytest` suite, baseline-vs-candidate model quality gate, and Trivy-scanned GHCR release CD.
+8. **Kubernetes Deployment on Minikube (`k8s/`)** (`namespace-external.yaml`, `pod.yaml`, `deployment.yaml`, `service.yaml`)
+   - Isolated `fraud-detection` namespace with `ExternalName` DNS aliases (`mlflow`, `minio` → `host.minikube.internal`) so external MLflow/MinIO services stay outside the cluster.
+   - Digest-pinned `fraud-api` workloads (`WEB_CONCURRENCY=1`, `100m/128Mi` requests, `500m/512Mi` limits) with 3-replica self-healing `Deployment`, `startupProbe`/`livenessProbe`/`readinessProbe`, zero-downtime `RollingUpdate`, and `ClusterIP` `Service`.
 
 ---
 
@@ -152,16 +155,45 @@ docker compose up -d --build
 - **MLflow UI:** `http://127.0.0.1:5001`
 - **MinIO Console:** `http://127.0.0.1:9001`
 
+### 3. Kubernetes Deployment (Minikube + External MLflow `@champion`)
+```bash
+# Ensure external MLflow + MinIO are running on the host
+docker compose up -d minio postgres mlflow
+
+# Build & load the API image into Minikube (and pin its immutable digest in k8s/)
+docker build -f Dockerfile.api -t fraud-detection-api:latest .
+minikube image load --overwrite fraud-detection-api:latest
+
+# Apply Namespace + ExternalName services (mlflow, minio), 3-replica Deployment, and ClusterIP Service
+kubectl apply -f k8s/namespace-external.yaml
+kubectl apply -f k8s/deployment.yaml
+kubectl apply -f k8s/service.yaml
+
+# Verify rollout, MLflow @champion startup logs, and expose locally
+kubectl rollout status deployment/fraud-api -n fraud-detection
+kubectl logs -n fraud-detection -l app=fraud-api --tail=20
+kubectl port-forward -n fraud-detection svc/fraud-api 8000:8000
+```
+
+> `k8s/pod.yaml` is also provided for single-pod debugging. Every pod sets `MLFLOW_TRACKING_URI=http://mlflow:5001` and `MLFLOW_MODEL_URI=models:/fraud-detection@champion`, loading the registered `@champion` version directly from the host MLflow server and reporting `model_source`, `model_version`, and `mlflow_run_id` on `GET /ready`.
+
 ---
 
 ## Repository Structure
 
 ```text
 fraud_detection/
-├── .github/workflows/ci.yml       # Lint, format, pytest, and model quality gate CI
+├── .github/workflows/
+│   ├── ci.yml                     # Lint, format, pytest, and model quality gate CI
+│   └── cd.yml                     # SemVer release build, smoke test, Trivy scan & GHCR push
 ├── configs/train.yaml             # Data, preprocessing, model, and tracking config
 ├── dags/fraud_detection_pipeline.py  # Airflow 3 DAG (DockerOperator + MLflow + quality gate)
 ├── data/raw/*.dvc                 # DVC pointers for train/test datasets
+├── k8s/
+│   ├── namespace-external.yaml    # Namespace `fraud-detection` + ExternalName services (mlflow, minio)
+│   ├── pod.yaml                   # Single-container digest-pinned Pod manifest
+│   ├── deployment.yaml            # 3-replica Deployment (WEB_CONCURRENCY=1, probes, RollingUpdate)
+│   └── service.yaml               # ClusterIP Service (port 8000) across fraud-api replicas
 ├── minio/                         # Least-privilege MinIO IAM policy definitions
 ├── reports/
 │   ├── metrics.json               # Tracked validation metrics (baseline for CI gate)

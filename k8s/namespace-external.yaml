@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fraud-detection
+  labels:
+    app.kubernetes.io/part-of: fraud-detection
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  namespace: fraud-detection
+  labels:
+    app.kubernetes.io/part-of: fraud-detection
+spec:
+  type: ExternalName
+  externalName: host.minikube.internal
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: fraud-detection
+  labels:
+    app.kubernetes.io/part-of: fraud-detection
+spec:
+  type: ExternalName
+  externalName: host.minikube.internal

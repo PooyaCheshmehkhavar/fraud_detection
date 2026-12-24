@@ -67,14 +67,14 @@ services:
       - --artifacts-destination
       - s3://mlflow-artifacts
       - --allowed-hosts
-      - localhost:5001,127.0.0.1:5001,mlflow:5000
+      - localhost:5001,127.0.0.1:5001,mlflow:5000,mlflow:5001,host.minikube.internal:5001
     environment:
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000
       AWS_ACCESS_KEY_ID: ${MINIO_MLFLOW_USER:?set MINIO_MLFLOW_USER}
       AWS_SECRET_ACCESS_KEY: ${MINIO_MLFLOW_PASSWORD:?set MINIO_MLFLOW_PASSWORD}
       AWS_DEFAULT_REGION: us-east-1
     ports:
-      - "127.0.0.1:5001:5000"
+      - "5001:5000"
     depends_on:
       postgres:
         condition: service_healthy

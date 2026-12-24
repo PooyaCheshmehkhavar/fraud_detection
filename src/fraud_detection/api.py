@@ -18,8 +18,10 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -50,7 +52,7 @@ from fraud_detection.schemas import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-logger = logging.getLogger("fraud_detection.api")
+logger = logging.getLogger("uvicorn.error")
 
 
 def _resolve_project_path(raw: str | Path, project_root: Path = PROJECT_ROOT) -> Path:
@@ -76,31 +78,140 @@ def _safe_key(raw: str) -> str:
 class ModelRegistryState:
     """Thread-safe holder for the live scikit-learn Pipeline artifact."""
 
-    def __init__(self, model_path: Path) -> None:
+    def __init__(
+        self,
+        model_path: Path,
+        mlflow_model_uri: str | None = None,
+        mlflow_tracking_uri: str | None = None,
+    ) -> None:
         self.model_path = model_path
+        self.mlflow_model_uri = mlflow_model_uri.strip() if mlflow_model_uri else None
+        self.mlflow_tracking_uri = mlflow_tracking_uri.strip() if mlflow_tracking_uri else None
         self._lock = threading.RLock()
         self.pipeline: Any = None
         self.feature_columns: list[str] = []
         self.model_type: str = "unknown"
         self.model_sha256: str = ""
+        self.model_source: str = "local"
+        self.model_version: str | None = None
+        self.mlflow_run_id: str | None = None
         self._loaded_mtime_ns: int | None = None
+
+    def _apply_artifact_file(self, artifact_path: Path) -> None:
+        artifact = joblib.load(artifact_path)
+        self.pipeline = artifact["pipeline"]
+        self.feature_columns = list(artifact["feature_columns"])
+        cfg = artifact.get("config") or {}
+        self.model_type = str(cfg.get("model", {}).get("type", type(self.pipeline).__name__))
+        self.model_sha256 = _file_sha256(artifact_path)
 
     def load(self) -> None:
         with self._lock:
             if not self.model_path.is_file():
                 raise FileNotFoundError(f"Model artifact not found: {self.model_path}")
             stat_res = self.model_path.stat()
-            artifact = joblib.load(self.model_path)
-            self.pipeline = artifact["pipeline"]
-            self.feature_columns = list(artifact["feature_columns"])
-            cfg = artifact.get("config") or {}
-            self.model_type = str(cfg.get("model", {}).get("type", type(self.pipeline).__name__))
-            self.model_sha256 = _file_sha256(self.model_path)
+            self._apply_artifact_file(self.model_path)
+            self.model_source = f"local:{self.model_path}"
+            self.model_version = None
+            self.mlflow_run_id = None
             self._loaded_mtime_ns = stat_res.st_mtime_ns
+
+    def load_from_mlflow(self) -> None:
+        """Resolve a registered MLflow model URI (e.g. models:/fraud-detection@champion) and load it."""
+        if not self.mlflow_model_uri:
+            raise ValueError("MLFLOW_MODEL_URI is not configured.")
+        if not self.mlflow_model_uri.startswith("models:/"):
+            raise ValueError(
+                f"Unsupported MLFLOW_MODEL_URI={self.mlflow_model_uri!r}; expected 'models:/<name>@<alias>' or 'models:/<name>/<version>'."
+            )
+
+        import mlflow
+        from mlflow.tracking import MlflowClient
+
+        tracking_uri = self.mlflow_tracking_uri or os.getenv("MLFLOW_TRACKING_URI")
+        if tracking_uri:
+            mlflow.set_tracking_uri(tracking_uri)
+        client = MlflowClient(tracking_uri=tracking_uri)
+
+        spec = self.mlflow_model_uri[len("models:/") :]
+        if "@" in spec:
+            model_name, alias = spec.split("@", 1)
+            mv = client.get_model_version_by_alias(model_name, alias)
+        elif "/" in spec:
+            model_name, version = spec.split("/", 1)
+            mv = client.get_model_version(model_name, version)
+        else:
+            raise ValueError(
+                f"Invalid MLFLOW_MODEL_URI={self.mlflow_model_uri!r}; specify '@<alias>' or '/<version>'."
+            )
+
+        with tempfile.TemporaryDirectory(prefix="mlflow_model_") as tmp_dir:
+            downloaded_file: Path | None = None
+            last_exc: Exception | None = None
+
+            # Fast path: stream directly through the MLflow HTTP artifact proxy (avoids presigned
+            # internal S3/MinIO hostnames that may not resolve from external clients or K8s pods).
+            if (
+                tracking_uri
+                and tracking_uri.startswith(("http://", "https://"))
+                and mv.source
+                and mv.source.startswith("mlflow-artifacts:/")
+            ):
+                rel_path = mv.source[len("mlflow-artifacts:/") :].lstrip("/")
+                if not rel_path.endswith(".joblib"):
+                    rel_path = f"{rel_path.rstrip('/')}/model.joblib"
+                proxy_url = (
+                    f"{tracking_uri.rstrip('/')}/api/2.0/mlflow-artifacts/artifacts/{rel_path}"
+                )
+                try:
+                    dest = Path(tmp_dir) / "model.joblib"
+                    with urllib.request.urlopen(proxy_url, timeout=30) as resp:
+                        dest.write_bytes(resp.read())
+                    downloaded_file = dest
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+
+            if downloaded_file is None:
+                candidate_uris: list[str] = []
+                if mv.run_id:
+                    candidate_uris.append(f"runs:/{mv.run_id}/model/model.joblib")
+                if mv.source:
+                    candidate_uris.append(mv.source)
+                for uri in candidate_uris:
+                    try:
+                        downloaded = Path(
+                            mlflow.artifacts.download_artifacts(
+                                artifact_uri=uri,
+                                dst_path=tmp_dir,
+                                tracking_uri=tracking_uri,
+                            )
+                        )
+                        if downloaded.is_file():
+                            downloaded_file = downloaded
+                            break
+                        nested = downloaded / "model.joblib"
+                        if nested.is_file():
+                            downloaded_file = nested
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+
+            if downloaded_file is None:
+                raise FileNotFoundError(
+                    f"Could not download model.joblib for {self.mlflow_model_uri} "
+                    f"(version={mv.version}, run_id={mv.run_id}): {last_exc}"
+                )
+
+            with self._lock:
+                self._apply_artifact_file(downloaded_file)
+                self.model_source = self.mlflow_model_uri
+                self.model_version = str(mv.version)
+                self.mlflow_run_id = mv.run_id
+                self._loaded_mtime_ns = None
 
     def _reload_if_updated(self) -> None:
         """Keep all Uvicorn workers synchronized after another worker promotes model.joblib."""
-        if not self.model_path.is_file():
+        if self._loaded_mtime_ns is None or not self.model_path.is_file():
             return
         current_mtime_ns = self.model_path.stat().st_mtime_ns
         if self._loaded_mtime_ns != current_mtime_ns:
@@ -127,6 +238,9 @@ class ModelRegistryState:
             self.feature_columns = []
             self.model_type = "unknown"
             self.model_sha256 = ""
+            self.model_source = "local"
+            self.model_version = None
+            self.mlflow_run_id = None
             self._loaded_mtime_ns = None
 
     def predict_rows(self, rows: list[dict[str, float]]) -> tuple[list[PredictionItem], str, str]:
@@ -341,6 +455,8 @@ def create_app(
     idempotency_db_path: Path | None = None,
     runs_dir: Path | None = None,
     project_root: Path | None = None,
+    mlflow_model_uri: str | None = None,
+    mlflow_tracking_uri: str | None = None,
 ) -> FastAPI:
     root = (project_root or PROJECT_ROOT).resolve()
     resolved_model_path = _resolve_project_path(
@@ -355,8 +471,18 @@ def create_app(
         runs_dir or os.getenv("FRAUD_RUNS_DIR", "reports/api_runs"),
         root,
     )
+    resolved_mlflow_model_uri = (
+        mlflow_model_uri if mlflow_model_uri is not None else os.getenv("MLFLOW_MODEL_URI")
+    )
+    resolved_mlflow_tracking_uri = (
+        mlflow_tracking_uri if mlflow_tracking_uri is not None else os.getenv("MLFLOW_TRACKING_URI")
+    )
 
-    model_state = ModelRegistryState(resolved_model_path)
+    model_state = ModelRegistryState(
+        resolved_model_path,
+        mlflow_model_uri=resolved_mlflow_model_uri,
+        mlflow_tracking_uri=resolved_mlflow_tracking_uri,
+    )
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):
@@ -369,10 +495,30 @@ def create_app(
                 "Recovered %d stale in_progress idempotency lock(s) on startup.", recovered
             )
 
-        if model_state.model_path.is_file():
+        if model_state.mlflow_model_uri:
+            try:
+                model_state.load_from_mlflow()
+                logger.info(
+                    "Loaded model from MLflow: uri=%s version=%s run_id=%s type=%s features=%d sha256=%s tracking_uri=%s",
+                    model_state.model_source,
+                    model_state.model_version,
+                    model_state.mlflow_run_id,
+                    model_state.model_type,
+                    len(model_state.feature_columns),
+                    model_state.model_sha256[:12],
+                    model_state.mlflow_tracking_uri,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to load model from MLflow uri=%s (tracking_uri=%s); /ready will answer 503.",
+                    model_state.mlflow_model_uri,
+                    model_state.mlflow_tracking_uri,
+                )
+        elif model_state.model_path.is_file():
             model_state.load()
             logger.info(
-                "Loaded model on startup: type=%s features=%d sha256=%s",
+                "Loaded local model on startup: path=%s type=%s features=%d sha256=%s",
+                model_state.model_path,
                 model_state.model_type,
                 len(model_state.feature_columns),
                 model_state.model_sha256[:12],
@@ -432,6 +578,9 @@ def create_app(
         started_at = getattr(application.state, "started_at", None)
         return {
             "status": "ready",
+            "model_source": model_state.model_source,
+            "model_version": model_state.model_version,
+            "mlflow_run_id": model_state.mlflow_run_id,
             "model_type": model_state.model_type,
             "model_sha256": model_state.model_sha256,
             "num_features": len(model_state.feature_columns),
