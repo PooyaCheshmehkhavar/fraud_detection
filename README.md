@@ -32,9 +32,9 @@ This repository is structured to reflect each stage of moving an ML system into 
    - FastAPI service with full `lifespan` startup/shutdown management, live/batch inference, single-request pipeline execution, SQLite WAL `Idempotency-Key` guarantees, and MLflow Model Registry `@champion` loading via `MLFLOW_MODEL_URI`.
 7. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `.github/workflows/cd.yml`, `src/fraud_detection/compare_metrics.py`)
    - Automated Poetry lock validation, Ruff lint/format checks, self-contained `pytest` suite, baseline-vs-candidate model quality gate, and Trivy-scanned GHCR release CD.
-8. **Kubernetes Deployment on Minikube (`k8s/`)** (`namespace-external.yaml`, `pod.yaml`, `deployment.yaml`, `service.yaml`)
+8. **Kubernetes Deployment on Minikube (`k8s/`)** (`namespace-external.yaml`, `pod.yaml`, `deployment.yaml`, `service.yaml`, `hpa.yaml`)
    - Isolated `fraud-detection` namespace with `ExternalName` DNS aliases (`mlflow`, `minio` → `host.minikube.internal`) so external MLflow/MinIO services stay outside the cluster.
-   - Digest-pinned `fraud-api` workloads (`WEB_CONCURRENCY=1`, `100m/128Mi` requests, `500m/512Mi` limits) with 3-replica self-healing `Deployment`, `startupProbe`/`livenessProbe`/`readinessProbe`, zero-downtime `RollingUpdate`, and `ClusterIP` `Service`.
+   - Digest-pinned `fraud-api` workloads (`WEB_CONCURRENCY=1`, `200m/256Mi` requests, `500m/512Mi` limits) with self-healing `Deployment`, `startupProbe`/`livenessProbe`/`readinessProbe`, zero-downtime `RollingUpdate`, `ClusterIP` `Service`, and CPU-based `HorizontalPodAutoscaler` (`2–6` replicas at `60%` target CPU utilization).
 
 ---
 
@@ -164,13 +164,18 @@ docker compose up -d minio postgres mlflow
 docker build -f Dockerfile.api -t fraud-detection-api:latest .
 minikube image load --overwrite fraud-detection-api:latest
 
-# Apply Namespace + ExternalName services (mlflow, minio), 3-replica Deployment, and ClusterIP Service
+# Enable metrics-server (required for HPA CPU metrics)
+minikube addons enable metrics-server
+
+# Apply Namespace + ExternalName services (mlflow, minio), Deployment, ClusterIP Service, and HPA (2–6 replicas @ 60% CPU)
 kubectl apply -f k8s/namespace-external.yaml
 kubectl apply -f k8s/deployment.yaml
 kubectl apply -f k8s/service.yaml
+kubectl apply -f k8s/hpa.yaml
 
-# Verify rollout, MLflow @champion startup logs, and expose locally
+# Verify rollout, HPA metrics, MLflow @champion startup logs, and expose locally
 kubectl rollout status deployment/fraud-api -n fraud-detection
+kubectl get hpa -n fraud-detection
 kubectl logs -n fraud-detection -l app=fraud-api --tail=20
 kubectl port-forward -n fraud-detection svc/fraud-api 8000:8000
 ```
@@ -192,12 +197,15 @@ fraud_detection/
 ├── k8s/
 │   ├── namespace-external.yaml    # Namespace `fraud-detection` + ExternalName services (mlflow, minio)
 │   ├── pod.yaml                   # Single-container digest-pinned Pod manifest
-│   ├── deployment.yaml            # 3-replica Deployment (WEB_CONCURRENCY=1, probes, RollingUpdate)
-│   └── service.yaml               # ClusterIP Service (port 8000) across fraud-api replicas
+│   ├── deployment.yaml            # Self-healing Deployment (WEB_CONCURRENCY=1, probes, RollingUpdate)
+│   ├── service.yaml               # ClusterIP Service (port 8000) across fraud-api replicas
+│   └── hpa.yaml                   # HorizontalPodAutoscaler (2–6 replicas, 60% CPU utilization target)
 ├── minio/                         # Least-privilege MinIO IAM policy definitions
 ├── reports/
 │   ├── metrics.json               # Tracked validation metrics (baseline for CI gate)
 │   └── classification_report.txt  # Validation classification report
+├── scripts/
+│   └── load_test.py               # Zero-dependency HTTP load test for HPA & rolling updates
 ├── src/fraud_detection/
 │   ├── schema.py                  # Single-source data contract (features, classes, RANGES)
 │   ├── validate.py                # Shared validator & `model-validate` CLI
