@@ -31,6 +31,10 @@ spec:
         app.kubernetes.io/component: api
         app.kubernetes.io/part-of: fraud-detection
         app.kubernetes.io/version: "0.1.3"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
     spec:
       restartPolicy: Always
       terminationGracePeriodSeconds: 30

@@ -2615,6 +2615,23 @@ files = [
 ]
 
 [[package]]
+name = "prometheus-client"
+version = "0.27.0"
+description = "Python client for the Prometheus monitoring system."
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "prometheus_client-0.27.0-py3-none-any.whl", hash = "sha256:1698cdc725dec6256cc9e7080217907ac8dd6cc7fa580eefd11af72c9db10b78"},
+    {file = "prometheus_client-0.27.0.tar.gz", hash = "sha256:31d444c2b0ede36066a749b48b81cd7ef7f9243a0b3a8a13834f1dd51ffb78d0"},
+]
+
+[package.extras]
+aiohttp = ["aiohttp"]
+django = ["django"]
+twisted = ["twisted"]
+
+[[package]]
 name = "prompt-toolkit"
 version = "3.0.53"
 description = "Library for building powerful interactive command lines in Python"
@@ -4320,4 +4337,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.15,<3.16"
-content-hash = "074d86ea8e9039e2bee01e2d91d3abf89029e71afdae3db6f43f1e8f0ecb6b0b"
+content-hash = "c6608c65ab3d9a1c0bf336e1ca4b6190a8a5723f6fffc3a80b3d8b2c1baa71fa"

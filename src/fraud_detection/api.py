@@ -3,6 +3,7 @@
 Endpoints:
     GET  /health                          Liveness probe
     GET  /ready                           Readiness probe (model + idempotency store)
+    GET  /metrics                         Prometheus scrape endpoint (text exposition format)
     POST /predict                         Single-transaction inference (idempotent when Idempotency-Key is sent)
     POST /predict/batch                   Batch transaction inference (idempotent when Idempotency-Key is sent)
     POST /pipeline/run                    Run validate -> preprocess -> train -> evaluate -> quality_gate -> predict
@@ -30,9 +31,16 @@ import joblib
 import numpy as np
 import pandas as pd
 import yaml
-from fastapi import FastAPI, Header, HTTPException, Response, status
+from fastapi import FastAPI, Header, HTTPException, Request, Response, status
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from fraud_detection.idempotency import IdempotencyStore, compute_request_hash
+from fraud_detection.metrics import (
+    IN_FLIGHT,
+    LATENCY,
+    REQUESTS,
+    observe_prediction_probability,
+)
 from fraud_detection.pipeline import (
     cmd_evaluate,
     cmd_predict,
@@ -541,7 +549,7 @@ def create_app(
             model_state.unload()
             store.close()
 
-    application = FastAPI(
+    app = FastAPI(
         title="Fraud Detection MLOps Service",
         version="1.0.0",
         description=(
@@ -552,8 +560,29 @@ def create_app(
         lifespan=lifespan,
     )
 
+    @app.middleware("http")
+    async def record_metrics(request: Request, call_next: Any) -> Response:
+        """Count and time every request under its route template, failures included."""
+        started = time.perf_counter()
+        status_code = 500  # stays 500 when the endpoint raises instead of answering
+        try:
+            with IN_FLIGHT.track_inprogress():
+                response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            endpoint = route.path if route else "unmatched"
+            LATENCY.labels(endpoint).observe(time.perf_counter() - started)
+            REQUESTS.labels(endpoint, request.method, str(status_code)).inc()
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics() -> Response:
+        """The current value of every metric, in the text format Prometheus scrapes."""
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
     def _get_idem_store() -> IdempotencyStore:
-        store = getattr(application.state, "idem_store", None)
+        store = getattr(app.state, "idem_store", None)
         if store is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -561,11 +590,11 @@ def create_app(
             )
         return store
 
-    @application.get("/health", tags=["ops"])
+    @app.get("/health", tags=["ops"])
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @application.get("/ready", tags=["ops"])
+    @app.get("/ready", tags=["ops"])
     def ready() -> dict[str, Any]:
         store = _get_idem_store()
         db_ok = store.ping()
@@ -575,7 +604,7 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={"idempotency_store_ok": db_ok, "model_loaded": loaded},
             )
-        started_at = getattr(application.state, "started_at", None)
+        started_at = getattr(app.state, "started_at", None)
         return {
             "status": "ready",
             "model_source": model_state.model_source,
@@ -590,7 +619,7 @@ def create_app(
             else 0.0,
         }
 
-    @application.post("/predict", response_model=PredictResponse, tags=["inference"])
+    @app.post("/predict", response_model=PredictResponse, tags=["inference"])
     def predict_one(
         payload: TransactionFeatures,
         response: Response,
@@ -617,6 +646,11 @@ def create_app(
 
         try:
             items, model_type, model_sha256 = model_state.predict_rows([body_dict])
+            observe_prediction_probability(
+                model_state.model_version,
+                items[0].probability,
+                items[0].decision_score,
+            )
             result = PredictResponse(
                 **items[0].model_dump(),
                 model_type=model_type,
@@ -633,7 +667,7 @@ def create_app(
                 store.abort(idempotency_key)
             raise
 
-    @application.post("/predict/batch", response_model=BatchPredictResponse, tags=["inference"])
+    @app.post("/predict/batch", response_model=BatchPredictResponse, tags=["inference"])
     def predict_batch(
         payload: BatchPredictRequest,
         response: Response,
@@ -661,6 +695,12 @@ def create_app(
         try:
             rows = [t.model_dump() for t in payload.transactions]
             items, model_type, model_sha256 = model_state.predict_rows(rows)
+            for item in items:
+                observe_prediction_probability(
+                    model_state.model_version,
+                    item.probability,
+                    item.decision_score,
+                )
             result = BatchPredictResponse(
                 count=len(items),
                 fraud_count=sum(1 for item in items if item.is_fraud),
@@ -679,7 +719,7 @@ def create_app(
                 store.abort(idempotency_key)
             raise
 
-    @application.post("/pipeline/run", response_model=PipelineRunResponse, tags=["pipeline"])
+    @app.post("/pipeline/run", response_model=PipelineRunResponse, tags=["pipeline"])
     def run_pipeline(
         payload: PipelineRunRequest,
         response: Response,
@@ -722,7 +762,7 @@ def create_app(
             store.abort(idempotency_key)
             raise
 
-    @application.get("/pipeline/runs/{idempotency_key}", tags=["pipeline"])
+    @app.get("/pipeline/runs/{idempotency_key}", tags=["pipeline"])
     def get_pipeline_run(idempotency_key: str) -> dict[str, Any]:
         store = _get_idem_store()
         record = store.get(idempotency_key)
@@ -733,7 +773,7 @@ def create_app(
             )
         return record
 
-    return application
+    return app
 
 
 app = create_app()

@@ -79,7 +79,11 @@ async def _asgi_request(
 
     await app(scope, receive, send)
     raw = b"".join(chunks).decode("utf-8")
-    parsed = json.loads(raw) if raw else None
+    content_type = resp_headers.get("content-type", "")
+    if raw and "application/json" in content_type:
+        parsed: Any = json.loads(raw)
+    else:
+        parsed = raw or None
     return status_code, resp_headers, parsed
 
 
@@ -381,5 +385,111 @@ def test_pipeline_run_executes_once_and_preserves_idempotency(
             if not r_body["quality_gate_passed"]:
                 assert r_body["promoted"] is False
                 assert r_body["stages"][-1]["status"] == "skipped"
+
+    asyncio.run(_run())
+
+
+def test_prometheus_metrics_and_low_cardinality(synthetic_project: dict[str, Any]) -> None:
+    from fraud_detection.metrics import IN_FLIGHT, PREDICTION_PROBABILITY
+
+    async def _run() -> None:
+        app = create_app(
+            model_path=synthetic_project["model_path"],
+            idempotency_db_path=synthetic_project["db_path"],
+            runs_dir=synthetic_project["runs_dir"],
+            project_root=synthetic_project["root"],
+        )
+        sample_row = synthetic_project["sample_row"]
+        sample_batch = synthetic_project["sample_batch"]
+
+        before_prob_count = next(
+            (
+                s.value
+                for m in PREDICTION_PROBABILITY.collect()
+                for s in m.samples
+                if s.name == "fraud_api_prediction_probability_count"
+                and s.labels.get("model_version") == "local"
+            ),
+            0.0,
+        )
+
+        async with app.router.lifespan_context(app):
+            c_health, _, _ = await _asgi_request(app, "GET", "/health")
+            assert c_health == 200
+
+            c_pred, _, _ = await _asgi_request(
+                app,
+                "POST",
+                "/predict",
+                json_body=sample_row,
+                headers={"Idempotency-Key": "metrics-pred-1"},
+            )
+            assert c_pred == 200
+
+            # Idempotent replay should not observe prediction probability twice.
+            c_replay, _, _ = await _asgi_request(
+                app,
+                "POST",
+                "/predict",
+                json_body=sample_row,
+                headers={"Idempotency-Key": "metrics-pred-1"},
+            )
+            assert c_replay == 200
+
+            c_batch, _, _ = await _asgi_request(
+                app,
+                "POST",
+                "/predict/batch",
+                json_body={"transactions": sample_batch},
+            )
+            assert c_batch == 200
+
+            # High-cardinality path parameters must collapse to the route template.
+            c_missing_run, _, _ = await _asgi_request(
+                app, "GET", "/pipeline/runs/secret-unique-idem-key-99999"
+            )
+            assert c_missing_run == 404
+
+            # Arbitrary unknown URLs must collapse to "unmatched".
+            c_unknown, _, _ = await _asgi_request(app, "GET", "/never-existed-random-path-42")
+            assert c_unknown == 404
+
+            m_code, m_headers, m_body = await _asgi_request(app, "GET", "/metrics")
+            assert m_code == 200
+            assert "text/plain" in m_headers.get("content-type", "")
+            assert isinstance(m_body, str)
+
+            # All three metric types (Counter, Histogram, Gauge) are exposed.
+            assert "fraud_api_requests_total{" in m_body
+            assert "fraud_api_request_duration_seconds_bucket{" in m_body
+            assert "fraud_api_requests_in_flight " in m_body
+            assert "fraud_api_prediction_probability_bucket{" in m_body
+
+            # Route templates & unmatched bucket prevent high-cardinality explosion.
+            assert (
+                'fraud_api_requests_total{endpoint="/pipeline/runs/{idempotency_key}",'
+                'method="GET",status="404"}' in m_body
+            )
+            assert (
+                'fraud_api_requests_total{endpoint="unmatched",method="GET",status="404"}' in m_body
+            )
+            assert "secret-unique-idem-key-99999" not in m_body
+            assert "never-existed-random-path-42" not in m_body
+            assert "metrics-pred-1" not in m_body
+
+            # Gauge returns to 0 after requests finish; 1 single + 5 batch = 6 observations
+            # (replayed /predict must not be double-counted).
+            assert IN_FLIGHT._value.get() == 0.0
+            after_prob_count = next(
+                (
+                    s.value
+                    for m in PREDICTION_PROBABILITY.collect()
+                    for s in m.samples
+                    if s.name == "fraud_api_prediction_probability_count"
+                    and s.labels.get("model_version") == "local"
+                ),
+                0.0,
+            )
+            assert after_prob_count - before_prob_count == 6.0
 
     asyncio.run(_run())
