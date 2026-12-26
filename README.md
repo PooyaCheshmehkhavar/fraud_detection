@@ -33,8 +33,8 @@ This repository is structured to reflect each stage of moving an ML system into 
 7. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `.github/workflows/cd.yml`, `src/fraud_detection/compare_metrics.py`)
    - Automated Poetry lock validation, Ruff lint/format checks, self-contained `pytest` suite, baseline-vs-candidate model quality gate, and Trivy-scanned GHCR release CD.
 8. **Kubernetes Deployment on Minikube (`k8s/`)** (`namespace-external.yaml`, `pod.yaml`, `deployment.yaml`, `service.yaml`, `hpa.yaml`)
-   - Isolated `fraud-detection` namespace with `ExternalName` DNS aliases (`mlflow`, `minio` → `host.minikube.internal`) so external MLflow/MinIO services stay outside the cluster.
-   - Digest-pinned `fraud-api` workloads (`WEB_CONCURRENCY=1`, `200m/256Mi` requests, `500m/512Mi` limits) with self-healing `Deployment`, zero-downtime `RollingUpdate` (`maxSurge: 2`, `maxUnavailable: 0`, `minReadySeconds: 5`), coordinated `startupProbe`/`livenessProbe`/`readinessProbe`, `preStop` graceful-drain hook, `ClusterIP` `Service`, and CPU-based `HorizontalPodAutoscaler` (`2–6` replicas at `60%` target CPU utilization).
+   - Isolated `fraud-detection` namespace enforced with Pod Security Admission (`pod-security.kubernetes.io/enforce: restricted`, `warn: restricted`) and `ExternalName` DNS aliases (`mlflow`, `minio` → `host.minikube.internal`) so external MLflow/MinIO services stay outside the cluster.
+   - Digest-pinned non-root (`USER 10001`, SUID-free) `fraud-api` workloads (`WEB_CONCURRENCY=1`, `200m/256Mi` requests, `500m/512Mi` limits) with Pod/Container `securityContext` (`runAsNonRoot`, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, `drop: ["ALL"]`, `readOnlyRootFilesystem: true`), `imagePullSecrets` (`ghcr-pull-secret`), zero-downtime `RollingUpdate` (`maxSurge: 2`, `maxUnavailable: 0`, `minReadySeconds: 5`), coordinated probes, `preStop` graceful-drain hook, `ClusterIP` `Service`, and CPU-based `HorizontalPodAutoscaler` (`2–6` replicas at `60%` target CPU utilization).
 
 ---
 

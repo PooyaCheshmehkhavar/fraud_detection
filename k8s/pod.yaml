@@ -8,11 +8,26 @@ metadata:
     app.kubernetes.io/name: fraud-api
     app.kubernetes.io/part-of: fraud-detection
 spec:
+  imagePullSecrets:
+    - name: ghcr-pull-secret
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: fraud-api
       # Pinned by immutable manifest digest loaded on the Minikube node (linux/arm64)
-      image: docker.io/library/fraud-detection-api@sha256:c0935ed3dc7f8007326436e629ab150c9df9bc9f68baa8f481eaf0e5c86c59a1
+      image: docker.io/library/fraud-detection-api@sha256:7370d5d1dfca5c92365f011aff9ec71234c14ad289b7d51723b9e9f7584bdbf8
       imagePullPolicy: IfNotPresent
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
       command:
         - uvicorn
         - fraud_detection.api:app
@@ -39,6 +54,8 @@ spec:
       volumeMounts:
         - name: api-state
           mountPath: /api-state
+        - name: tmp
+          mountPath: /tmp
       resources:
         requests:
           cpu: "100m"
@@ -64,4 +81,6 @@ spec:
         failureThreshold: 6
   volumes:
     - name: api-state
+      emptyDir: {}
+    - name: tmp
       emptyDir: {}
