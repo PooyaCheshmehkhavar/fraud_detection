@@ -95,10 +95,11 @@ The `fraud-api` service (`src/fraud_detection/api.py`) exposes both low-latency 
 | `GET` | `/pipeline/runs/{idempotency_key}` | Inspects stored status and results of a previous pipeline execution |
 
 ### Idempotency & Multi-Worker Guarantees
-- Backed by a persistent SQLite WAL database (`idempotency.py`) using atomic `BEGIN IMMEDIATE` reservations.
+- Backed by a SQLite WAL database (`idempotency.py`) using atomic `BEGIN IMMEDIATE` reservations.
 - Retrying with the same `Idempotency-Key` and identical payload returns the cached response immediately (`X-Idempotency-Replayed: true`) without re-running stages.
 - Reusing an `Idempotency-Key` with a different payload or sending a concurrent duplicate while `in_progress` returns `409 Conflict`.
 - On startup, FastAPI `lifespan` loads the model once per worker and recovers only stale (`>30m`) orphaned locks without disturbing active workers; on shutdown, it unloads the model and checkpoints the SQLite WAL cleanly.
+- **Architectural Trade-off (Per-Pod SQLite in Kubernetes):** In the Kubernetes deployment (`k8s/deployment.yaml`), `/api-state/idempotency.db` is mounted on a per-pod `emptyDir` volume. This is an **intentional trade-off for operational simplicity** (avoiding an additional shared state dependency in the cluster and keeping pods self-contained under `readOnlyRootFilesystem: true`): idempotency guarantees hold **per pod** rather than globally across replicas or pod restarts. In a multi-replica production setup requiring strict cluster-wide deduplication, this store would be swapped for a shared backend (e.g., PostgreSQL or Redis).
 
 ---
 
