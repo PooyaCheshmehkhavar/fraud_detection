@@ -19,6 +19,12 @@ class TransactionFeatures(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    order_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Optional business order/transaction identifier for delayed outcome joins.",
+    )
     Time: float = _bounded("Time")
     V1: float = _bounded("V1")
     V2: float = _bounded("V2")
@@ -52,6 +58,7 @@ class TransactionFeatures(BaseModel):
 
 
 class PredictionItem(BaseModel):
+    order_id: str | None = None
     prediction: int
     is_fraud: bool
     decision_score: float | None = None

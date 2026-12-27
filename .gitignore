@@ -26,6 +26,7 @@ reports/api_idempotency.db
 reports/api_idempotency.db-shm
 reports/api_idempotency.db-wal
 reports/api_runs/
+reports/drift/
 
 # Tutorial / scratch files
 dags/hello_pipeline.py

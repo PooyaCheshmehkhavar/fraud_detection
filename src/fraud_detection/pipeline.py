@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -210,12 +211,17 @@ def cmd_evaluate(
             mlflow.set_experiment(str(tracking_cfg.get("experiment", "fraud-detection")))
             with mlflow.start_run(run_name=run_name or tracking_cfg.get("run_name")) as run:
                 mlflow_run_id = run.info.run_id
-                mlflow.set_tags(
-                    {
-                        "orchestrator": "airflow",
-                        "model_type": str(cfg.get("model", {}).get("type", "svc")),
-                    }
-                )
+                train_path = Path(cfg.get("data", {}).get("train_path", "data/raw/fraud_train.csv"))
+                run_tags: dict[str, str] = {
+                    "orchestrator": "airflow",
+                    "model_type": str(cfg.get("model", {}).get("type", "svc")),
+                    "data_path": str(train_path),
+                }
+                if train_path.is_file():
+                    run_tags["data_md5"] = hashlib.md5(
+                        train_path.read_bytes(), usedforsecurity=False
+                    ).hexdigest()
+                mlflow.set_tags(run_tags)
                 flat_params = _flatten_dict(
                     {
                         "data": cfg.get("data", {}),

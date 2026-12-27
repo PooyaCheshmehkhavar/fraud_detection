@@ -40,6 +40,25 @@ PREDICTION_PROBABILITY = Histogram(
     ["model_version"],
     buckets=PROBABILITY_BUCKETS,
 )
+INFERENCE_RECORDS = Counter(
+    "fraud_api_inference_records_total",
+    "Inference log records by delivery outcome (uploaded, dropped, failed).",
+    ["status"],
+)
+
+
+def effective_probability(
+    probability: float | None,
+    decision_score: float | None = None,
+) -> float | None:
+    """Return bounded [0, 1] fraud probability, falling back to sigmoid(decision_score)."""
+    value: float | None = probability
+    if value is None and decision_score is not None:
+        clamped = max(-500.0, min(500.0, float(decision_score)))
+        value = 1.0 / (1.0 + math.exp(-clamped))
+    if value is None:
+        return None
+    return max(0.0, min(1.0, float(value)))
 
 
 def observe_prediction_probability(
@@ -53,13 +72,9 @@ def observe_prediction_probability(
     we map it through a numerically stable logistic sigmoid into [0, 1] so the
     distribution remains observable across all model families.
     """
-    value: float | None = probability
-    if value is None and decision_score is not None:
-        clamped = max(-500.0, min(500.0, float(decision_score)))
-        value = 1.0 / (1.0 + math.exp(-clamped))
-    if value is None:
+    bounded = effective_probability(probability, decision_score)
+    if bounded is None:
         return
 
-    bounded = max(0.0, min(1.0, float(value)))
     version_label = model_version or "local"
     PREDICTION_PROBABILITY.labels(version_label).observe(bounded)

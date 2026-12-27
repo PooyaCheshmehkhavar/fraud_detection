@@ -81,6 +81,30 @@ spec:
               value: /api-state/idempotency.db
             - name: FRAUD_RUNS_DIR
               value: /api-state/runs
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: INFERENCE_LOG_ENABLED
+              value: "true"
+            - name: INFERENCE_LOG_ENDPOINT
+              value: http://minio:9000
+            - name: INFERENCE_LOG_BUCKET
+              value: inference-logs
+            - name: INFERENCE_LOG_BATCH_SIZE
+              value: "50"
+            - name: INFERENCE_LOG_FLUSH_SECONDS
+              value: "5"
+            - name: INFERENCE_LOG_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: api-logger-minio
+                  key: access_key
+            - name: INFERENCE_LOG_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: api-logger-minio
+                  key: secret_key
           volumeMounts:
             - name: api-state
               mountPath: /api-state

@@ -17,12 +17,16 @@ dependencies = [
     "fastapi (==0.142.2)",
     "uvicorn (==0.54.0)",
     "prometheus-client (>=0.27.0,<1.0.0)",
+    "boto3 (>=1.35,<1.44)",
 ]
 
 [project.scripts]
 model-train = "fraud_detection.train:main"
 model-validate = "fraud_detection.validate:main"
+fraud-drift = "fraud_detection.drift:main"
 
+[project.optional-dependencies]
+monitor = ["evidently (==0.7.23)"]
 [tool.poetry]
 packages = [
     { include = "fraud_detection", from = "src" },

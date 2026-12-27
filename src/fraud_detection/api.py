@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -35,10 +36,12 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, status
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from fraud_detection.idempotency import IdempotencyStore, compute_request_hash
+from fraud_detection.inference_logs import InferenceLogger, record_of
 from fraud_detection.metrics import (
     IN_FLIGHT,
     LATENCY,
     REQUESTS,
+    effective_probability,
     observe_prediction_probability,
 )
 from fraud_detection.pipeline import (
@@ -465,6 +468,7 @@ def create_app(
     project_root: Path | None = None,
     mlflow_model_uri: str | None = None,
     mlflow_tracking_uri: str | None = None,
+    inference_logger: InferenceLogger | None = None,
 ) -> FastAPI:
     root = (project_root or PROJECT_ROOT).resolve()
     resolved_model_path = _resolve_project_path(
@@ -534,18 +538,27 @@ def create_app(
         else:
             logger.warning("No model artifact found at %s on startup.", model_state.model_path)
 
+        resolved_inf_logger = (
+            inference_logger if inference_logger is not None else InferenceLogger.from_env()
+        )
+        if resolved_inf_logger is not None:
+            resolved_inf_logger.start()
+
         app_instance.state.model_state = model_state
         app_instance.state.idem_store = store
         app_instance.state.runs_dir = resolved_runs_dir
         app_instance.state.started_at = time.monotonic()
+        app_instance.state.inference_logger = resolved_inf_logger
 
         try:
             yield
         finally:
             # --- Shutdown ---
             logger.info(
-                "Shutting down Fraud Detection API: unloading model and checkpointing SQLite WAL."
+                "Shutting down Fraud Detection API: flushing inference logs, unloading model and checkpointing SQLite WAL."
             )
+            if resolved_inf_logger is not None:
+                resolved_inf_logger.stop()
             model_state.unload()
             store.close()
 
@@ -646,13 +659,29 @@ def create_app(
 
         try:
             items, model_type, model_sha256 = model_state.predict_rows([body_dict])
+            resolved_order_id = payload.order_id or str(uuid.uuid4())
+            item = items[0].model_copy(update={"order_id": resolved_order_id})
             observe_prediction_probability(
                 model_state.model_version,
-                items[0].probability,
-                items[0].decision_score,
+                item.probability,
+                item.decision_score,
             )
+            inf_logger: InferenceLogger | None = getattr(app.state, "inference_logger", None)
+            if inf_logger is not None:
+                prob = effective_probability(item.probability, item.decision_score)
+                inf_logger.write(
+                    record_of(
+                        order=body_dict,
+                        order_id=resolved_order_id,
+                        probability=prob if prob is not None else float(item.prediction),
+                        is_fraud=item.is_fraud,
+                        prediction=item.prediction,
+                        decision_score=item.decision_score,
+                        version=model_state.model_version or "local",
+                    )
+                )
             result = PredictResponse(
-                **items[0].model_dump(),
+                **item.model_dump(),
                 model_type=model_type,
                 model_sha256=model_sha256,
                 idempotency_key=idempotency_key,
@@ -695,16 +724,35 @@ def create_app(
         try:
             rows = [t.model_dump() for t in payload.transactions]
             items, model_type, model_sha256 = model_state.predict_rows(rows)
-            for item in items:
+            inf_logger: InferenceLogger | None = getattr(app.state, "inference_logger", None)
+            version_label = model_state.model_version or "local"
+            enriched_items: list[PredictionItem] = []
+            for row, item in zip(rows, items, strict=True):
+                resolved_order_id = row.get("order_id") or str(uuid.uuid4())
+                enriched = item.model_copy(update={"order_id": resolved_order_id})
+                enriched_items.append(enriched)
                 observe_prediction_probability(
                     model_state.model_version,
-                    item.probability,
-                    item.decision_score,
+                    enriched.probability,
+                    enriched.decision_score,
                 )
+                if inf_logger is not None:
+                    prob = effective_probability(enriched.probability, enriched.decision_score)
+                    inf_logger.write(
+                        record_of(
+                            order=row,
+                            order_id=resolved_order_id,
+                            probability=prob if prob is not None else float(enriched.prediction),
+                            is_fraud=enriched.is_fraud,
+                            prediction=enriched.prediction,
+                            decision_score=enriched.decision_score,
+                            version=version_label,
+                        )
+                    )
             result = BatchPredictResponse(
-                count=len(items),
-                fraud_count=sum(1 for item in items if item.is_fraud),
-                predictions=items,
+                count=len(enriched_items),
+                fraud_count=sum(1 for item in enriched_items if item.is_fraud),
+                predictions=enriched_items,
                 model_type=model_type,
                 model_sha256=model_sha256,
                 idempotency_key=idempotency_key,

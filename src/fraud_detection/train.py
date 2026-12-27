@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -187,6 +188,8 @@ def train_from_config(config_path: Path, run_name_override: str | None = None) -
         tags: dict[str, str] = {
             "source_repo": "Data-Science-Assignments/ML/fraud_detection",
             "model_type": str(model_cfg.get("type", "svc")),
+            "data_path": str(train_path),
+            "data_md5": hashlib.md5(train_path.read_bytes(), usedforsecurity=False).hexdigest(),
         }
         if git_sha := _get_git_commit():
             tags["git_commit"] = git_sha

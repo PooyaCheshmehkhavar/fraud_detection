@@ -1,0 +1,82 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: drift-monitor
+  namespace: fraud-detection
+  labels:
+    app: drift-monitor
+    app.kubernetes.io/name: drift-monitor
+    app.kubernetes.io/component: monitoring
+    app.kubernetes.io/part-of: fraud-detection
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: drift-monitor
+            app.kubernetes.io/name: drift-monitor
+            app.kubernetes.io/component: monitoring
+            app.kubernetes.io/part-of: fraud-detection
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: ghcr-pull-secret
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: drift-monitor
+              image: ghcr.io/pooyacheshmehkhavar/fraud-detection-api@sha256:4eb034421c6aaa805844930784e79b90d6fd34ffa5724bd23e83943659eb10fd
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - python
+                - -m
+                - fraud_detection.drift
+              env:
+                - name: DRIFT_MINIO_ENDPOINT
+                  value: http://minio:9000
+                - name: INFERENCE_LOG_BUCKET
+                  value: inference-logs
+                - name: ORDERS_LANDING_BUCKET
+                  value: orders-landing
+                - name: FRAUD_REFERENCE_DATA
+                  value: /app/data/raw/fraud_train.csv
+                - name: DRIFT_MINIO_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: drift-monitor-minio
+                      key: access_key
+                - name: DRIFT_MINIO_SECRET_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: drift-monitor-minio
+                      key: secret_key
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+          volumes:
+            - name: tmp
+              emptyDir: {}
