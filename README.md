@@ -1,6 +1,6 @@
 # Credit Card Fraud Detection — From Notebook to Production (MLOps)
 
-An end-to-end MLOps engineering repository that takes a credit-card fraud detection model from an exploratory Jupyter notebook to a reproducible, automated, containerized, and CI-gated production system.
+An end-to-end MLOps engineering repository (`v1.0.0`) that takes a credit-card fraud detection model from an exploratory Jupyter notebook to a reproducible, CI/CD-gated, Kubernetes-deployed, fully observable, and drift-monitored production system.
 
 The model classifies 30-feature credit-card transactions (`Time`, `V1`–`V28`, `Amount`) into legitimate (`0`) vs. fraudulent (`1`) using a leak-free preprocessing pipeline and a linear `SVC` baseline (`f1_fraud = 0.9367`, `recall_fraud = 1.0000`, `roc_auc = 0.9999`, `pr_auc = 0.9979`).
 
@@ -32,9 +32,20 @@ This repository is structured to reflect each stage of moving an ML system into 
    - FastAPI service with full `lifespan` startup/shutdown management, live/batch inference, single-request pipeline execution, SQLite WAL `Idempotency-Key` guarantees, and MLflow Model Registry `@champion` loading via `MLFLOW_MODEL_URI`.
 7. **Continuous Integration & Tamper-Resistant Quality Gate (GitHub Actions)** (`.github/workflows/ci.yml`, `.github/workflows/cd.yml`, `src/fraud_detection/compare_metrics.py`)
    - Automated Poetry lock validation, Ruff lint/format checks, self-contained `pytest` suite, baseline-vs-candidate model quality gate, and Trivy-scanned GHCR release CD.
-8. **Kubernetes Deployment on Minikube (`k8s/`)** (`namespace-external.yaml`, `pod.yaml`, `deployment.yaml`, `service.yaml`, `hpa.yaml`)
+8. **Kubernetes Deployment on Minikube (`k8s/`)** (`namespace-external.yaml`, `pod.yaml`, `deployment.yaml`, `service.yaml`, `hpa.yaml`, `drift-monitor-cronjob.yaml`)
    - Isolated `fraud-detection` namespace enforced with Pod Security Admission (`pod-security.kubernetes.io/enforce: restricted`, `warn: restricted`) and `ExternalName` DNS aliases (`mlflow`, `minio` → `host.minikube.internal`) so external MLflow/MinIO services stay outside the cluster.
    - Digest-pinned non-root (`USER 10001`, SUID-free) `fraud-api` workloads (`WEB_CONCURRENCY=1`, `200m/256Mi` requests, `500m/512Mi` limits) with Pod/Container `securityContext` (`runAsNonRoot`, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, `drop: ["ALL"]`, `readOnlyRootFilesystem: true`), `imagePullSecrets` (`ghcr-pull-secret`), zero-downtime `RollingUpdate` (`maxSurge: 2`, `maxUnavailable: 0`, `minReadySeconds: 5`), coordinated probes, `preStop` graceful-drain hook, `ClusterIP` `Service`, and CPU-based `HorizontalPodAutoscaler` (`2–6` replicas at `60%` target CPU utilization).
+9. **Production Observability (Prometheus + Grafana on Kubernetes)** (`src/fraud_detection/metrics.py`, `k8s/monitoring/`)
+   - Low-cardinality Prometheus metrics (`fraud_api_requests_total`, `fraud_api_request_duration_seconds`, `fraud_api_requests_in_flight`, `fraud_api_prediction_probability`, `fraud_api_inference_records_total`) keyed strictly by FastAPI route template (`route.path` / `"unmatched"`) and bounded `model_version`, exposed at `GET /metrics` (`include_in_schema=False`).
+   - Per-pod Prometheus scraping via Kubernetes pod service discovery (`prometheus.io/scrape`, `port`, `path`) so counters remain monotonic per pod rather than jumping across load-balanced Service hits.
+   - Kustomize-managed Prometheus + Grafana stack (`k8s/monitoring/`) with pre-provisioned datasource and dashboard (`dashboards/fraud-api.json`) tracking traffic rate, 5xx error rate, p95/p99 latency, in-flight requests, prediction probability distribution, and inference log delivery (`uploaded` / `dropped` / `failed`).
+10. **Asynchronous Inference Logging & Least-Privilege MinIO IAM** (`src/fraud_detection/inference_logs.py`, `minio/api-logger-policy.json`, `minio/drift-monitor-policy.json`)
+    - Decoupled from the request path: `/predict` and `/predict/batch` enqueue records via non-blocking `queue.Queue.put_nowait` and return immediately; a background thread batches and uploads JSON Lines files under `s3://inference-logs/predictions/date=YYYY-MM-DD/<pod>-<HHMMSSffffff>.jsonl` containing features, `order_id`, `model_version`, `fraud_probability`, and `is_fraud`.
+    - Strict MinIO IAM separation: `api-logger` has write-only `s3:PutObject` on `inference-logs/predictions/*` (no list/read/delete), while `drift-monitor` has read-only access to `inference-logs/predictions/*` and `orders-landing/*` and write-only `s3:PutObject` on `inference-logs/drift-reports/*`.
+11. **Champion-Referenced Drift Monitoring, Airflow Automation & Immediate Alerting** (`src/fraud_detection/drift.py`, `src/fraud_detection/alerting.py`, `dags/drift_monitoring_dag.py`)
+    - Resolves the active MLflow `@champion` model version, loads the exact training snapshot recorded in its `data_path` tag, verifies integrity via `data_md5` (or `data_sha256`), scores the reference once with the champion model to build `fraud_probability`, and filters daily live logs strictly to `model_version == champion.version` (safe during rolling updates).
+    - Runs **Evidently AI (`0.7.23`)** (`DataDriftPreset` with KS test + `ValueDrift` on `fraud_probability`) to generate both interactive **HTML** and **JSON** reports, and joins live `order_id`s with delayed ground truth in `orders-landing/outcomes/` to measure **concept drift** (precision, recall, F1, accuracy).
+    - Enforces three false-positive guardrails (**≥30%** drifted-column threshold `DRIFT_SHARE=0.3`, minimum **500** daily champion records `MIN_DAILY_RECORDS=500`, and an automated **no-drift control experiment** `--control-check`) inside a daily Airflow 3 DAG (`fraud_drift_monitoring`) with immediate alerting for both drift detection and monitoring pipeline failures.
 
 ---
 
@@ -81,6 +92,46 @@ Cron Schedule (2nd of every month, 03:00 UTC, max_active_runs=1)
 
 ---
 
+## Daily Drift Monitoring & Immediate Alerting (Airflow 3 + Evidently AI)
+
+Live data drift, prediction drift, and concept drift are monitored daily by the `fraud_drift_monitoring` DAG (`dags/drift_monitoring_dag.py`):
+
+```text
+Cron Schedule (Daily, 01:00 UTC — evaluates yesterday's completed UTC partition)
+        │
+        ▼
+  prepare_drift_run          (creates /pipeline-data/drift/<day>_<run_id>)
+        │
+        ▼
+  preflight_services         (checks MLflow & MinIO health; fails fast + alerts immediately)
+        │
+        ▼
+  run_evidently_drift        [DockerOperator / fraud-detection-pipeline:latest]
+        │                    1. Resolves MLflow @champion + verifies snapshot MD5
+        │                    2. Scores reference with champion -> fraud_probability
+        │                    3. Filters live JSONL logs strictly to model_version == champion
+        │                    4. Enforces >= 500 daily records & runs no-drift control check
+        │                    5. Runs Evidently (KS, drift_share=0.30) + order_id concept drift
+        │                    6. Uploads HTML + JSON + summary to s3://inference-logs/drift-reports/
+        ▼
+  evaluate_drift_result      [@task.branch]
+       /        |         \
+  <500/   drift |   clean  \
+     ▼          ▼           ▼
+record_      send_drift_   record_
+insufficient _alert        healthy_day
+_data        (CRITICAL/    (0 alerts)
+(0 alerts)    WARNING)
+```
+
+### Alerting & Anti-False-Positive Guarantees
+- **Drift Alert Condition:** Fires immediately whenever **`dataset_drift`** (significant KS shift across `>= 30%` of input features at `p < 0.05`) **OR** **`prediction_drift`** (significant shift in `fraud_probability` at `p < 0.05`) **OR** concept drift triggers.
+- **Zero-Blind-Spot Pipeline Failure Alerts:** Every task has `on_retry_callback=alert_pipeline_retry` (immediate warning on attempt 1) and both task-level and DAG-level `on_failure_callback=alert_pipeline_failure` (immediate `CRITICAL` alert on MLflow/MinIO outage, MD5 mismatch, missing logs, container failure, or DAG timeout).
+- **Multi-Channel Delivery (`alerting.py`):** Supports HTTP JSON webhooks (`DRIFT_ALERT_WEBHOOK_URL` — compatible with Slack, Mattermost, Discord, Alertmanager, ntfy), optional Telegram (`ALERT_TELEGRAM_BOT_TOKEN` + `ALERT_TELEGRAM_CHAT_ID`), and immutable local audit logging (`/pipeline-data/alerts/drift-alerts.jsonl`).
+- **False-Positive Guardrails:** `DRIFT_SHARE = 0.30`, `MIN_DAILY_RECORDS = 500`, and an automated disjoint holdout control check (`--control-check`, empirically verified `0/5` false alarms across 5 random 500-row splits of `fraud_train.csv`).
+
+---
+
 ## Serving API (FastAPI)
 
 The `fraud-api` service (`src/fraud_detection/api.py`) exposes both low-latency inference and single-request pipeline execution with **4 Uvicorn workers**, **lifespan** management, and **SQLite WAL idempotency**:
@@ -89,8 +140,9 @@ The `fraud-api` service (`src/fraud_detection/api.py`) exposes both low-latency 
 |---|---|---|
 | `GET` | `/health` | Liveness probe |
 | `GET` | `/ready` | Readiness probe (verifies loaded model SHA-256, feature count, SQLite store, and uptime) |
-| `POST` | `/predict` | Single-transaction inference (supports `Idempotency-Key` replay & `409 Conflict` detection) |
-| `POST` | `/predict/batch` | Batch inference up to 1,000 rows (supports `Idempotency-Key`) |
+| `GET` | `/metrics` | Prometheus text exposition metrics (hidden from OpenAPI `/docs`) |
+| `POST` | `/predict` | Single-transaction inference (optional `order_id`, `Idempotency-Key` replay & async JSONL logging) |
+| `POST` | `/predict/batch` | Batch inference up to 1,000 rows (supports `order_id`, `Idempotency-Key` & async JSONL logging) |
 | `POST` | `/pipeline/run` | Executes `validate -> preprocess -> train -> evaluate -> quality_gate -> predict` once per request (**requires `Idempotency-Key`**); atomically promotes & hot-reloads the model across all 4 workers if the gate passes |
 | `GET` | `/pipeline/runs/{idempotency_key}` | Inspects stored status and results of a previous pipeline execution |
 
@@ -124,15 +176,21 @@ GitHub Actions (`.github/workflows/ci.yml`) is ordered strictly by the **Fail-Fa
 
 ## Quick Start
 
-### 1. Local Development
+### 1. Local Development & On-Demand Drift Monitoring
 ```bash
-poetry install
+poetry install --extras monitor
 poetry run ruff check src tests
 poetry run ruff format --check src tests
 poetry run pytest -q
 
 # Start FastAPI with 4 workers (Swagger UI at http://127.0.0.1:8000/docs)
 poetry run uvicorn fraud_detection.api:app --host 127.0.0.1 --port 8000 --workers 4
+
+# Run champion-referenced Evidently drift check for a specific UTC day (outputs HTML + JSON)
+export MLFLOW_TRACKING_URI=http://localhost:5001 MLFLOW_ENABLE_PROXY_MULTIPART_DOWNLOAD=false
+export MINIO_ENDPOINT=http://localhost:9000
+export AWS_ACCESS_KEY_ID="$MINIO_MONITOR_USER" AWS_SECRET_ACCESS_KEY="$MINIO_MONITOR_PASSWORD"
+poetry run fraud-drift --day 2026-10-05 --control-check --output-dir reports/drift
 ```
 
 ### 2. Full Containerized Stack (MinIO + MLflow + Airflow 3 + FastAPI)
@@ -168,17 +226,23 @@ minikube image load --overwrite fraud-detection-api:latest
 # Enable metrics-server (required for HPA CPU metrics)
 minikube addons enable metrics-server
 
-# Apply Namespace + ExternalName services (mlflow, minio), Deployment, ClusterIP Service, and HPA (2–6 replicas @ 60% CPU)
+# Apply Namespace + ExternalName services (mlflow, minio), Deployment, ClusterIP Service, HPA, and Drift CronJob
 kubectl apply -f k8s/namespace-external.yaml
 kubectl apply -f k8s/deployment.yaml
 kubectl apply -f k8s/service.yaml
 kubectl apply -f k8s/hpa.yaml
+kubectl apply -f k8s/drift-monitor-cronjob.yaml
 
-# Verify rollout, HPA metrics, MLflow @champion startup logs, and expose locally
+# Deploy Prometheus & Grafana monitoring stack
+kubectl apply -k k8s/monitoring
+
+# Verify rollout, HPA metrics, monitoring pods, and expose locally
 kubectl rollout status deployment/fraud-api -n fraud-detection
 kubectl get hpa -n fraud-detection
-kubectl logs -n fraud-detection -l app=fraud-api --tail=20
+kubectl get pods -n monitoring
 kubectl port-forward -n fraud-detection svc/fraud-api 8000:8000
+kubectl port-forward -n monitoring svc/grafana 3000:3000
+kubectl port-forward -n monitoring svc/prometheus 9090:9090
 ```
 
 > `k8s/pod.yaml` is also provided for single-pod debugging. Every pod sets `MLFLOW_TRACKING_URI=http://mlflow:5001` and `MLFLOW_MODEL_URI=models:/fraud-detection@champion`, loading the registered `@champion` version directly from the host MLflow server and reporting `model_source`, `model_version`, and `mlflow_run_id` on `GET /ready`.
@@ -193,35 +257,48 @@ fraud_detection/
 │   ├── ci.yml                     # Lint, format, pytest, and model quality gate CI
 │   └── cd.yml                     # SemVer release build, smoke test, Trivy scan & GHCR push
 ├── configs/train.yaml             # Data, preprocessing, model, and tracking config
-├── dags/fraud_detection_pipeline.py  # Airflow 3 DAG (DockerOperator + MLflow + quality gate)
-├── data/raw/*.dvc                 # DVC pointers for train/test datasets
+├── dags/
+│   ├── fraud_detection_pipeline.py  # Monthly Airflow 3 training & quality-gate DAG
+│   └── drift_monitoring_dag.py      # Daily Airflow 3 Evidently drift DAG + immediate alerting
+├── data/raw/*.dvc                   # DVC pointers for train/test datasets
 ├── k8s/
-│   ├── namespace-external.yaml    # Namespace `fraud-detection` + ExternalName services (mlflow, minio)
-│   ├── pod.yaml                   # Single-container digest-pinned Pod manifest
-│   ├── deployment.yaml            # Self-healing Deployment (WEB_CONCURRENCY=1, probes, RollingUpdate)
-│   ├── service.yaml               # ClusterIP Service (port 8000) across fraud-api replicas
-│   └── hpa.yaml                   # HorizontalPodAutoscaler (2–6 replicas, 60% CPU utilization target)
-├── minio/                         # Least-privilege MinIO IAM policy definitions
+│   ├── namespace-external.yaml      # Namespace `fraud-detection` (restricted PSS) + ExternalName services
+│   ├── pod.yaml                     # Single-container digest-pinned Pod manifest
+│   ├── deployment.yaml              # Self-healing Deployment (probes, RollingUpdate, async logger, Prometheus annotations)
+│   ├── service.yaml                 # ClusterIP Service (port 8000) across fraud-api replicas
+│   ├── hpa.yaml                     # HorizontalPodAutoscaler (2–6 replicas, 60% CPU utilization target)
+│   ├── drift-monitor-cronjob.yaml   # Hourly Kubernetes CronJob for drift monitoring (restricted PSS)
+│   └── monitoring/                  # Kustomize Prometheus + Grafana stack & pre-provisioned dashboard
+├── minio/
+│   ├── api-logger-policy.json       # Least-privilege write-only policy for inference-logs/predictions/*
+│   ├── drift-monitor-policy.json    # Read-only logs/landing + write-only drift-reports/* policy
+│   └── ...                          # DVC, MLflow & pipeline MinIO IAM policies
 ├── reports/
-│   ├── metrics.json               # Tracked validation metrics (baseline for CI gate)
-│   └── classification_report.txt  # Validation classification report
+│   ├── metrics.json                 # Tracked validation metrics (baseline for CI gate)
+│   └── classification_report.txt    # Validation classification report
 ├── scripts/
-│   └── load_test.py               # Zero-dependency HTTP load test for HPA & rolling updates
+│   └── load_test.py                 # Zero-dependency HTTP load test for HPA, burst & rolling updates
 ├── src/fraud_detection/
-│   ├── schema.py                  # Single-source data contract (features, classes, RANGES)
-│   ├── validate.py                # Shared validator & `model-validate` CLI
-│   ├── preprocessing.py           # Leak-free train_only IQR filtering & splits
-│   ├── model.py                   # Scikit-learn pipeline factory
-│   ├── train.py                   # DVC + MLflow training entrypoint
-│   ├── pipeline.py                # Modular stage CLI used by Airflow & FastAPI
-│   ├── api.py                     # FastAPI app (lifespan, inference, /pipeline/run)
-│   ├── idempotency.py             # Multi-worker SQLite WAL Idempotency-Key store
-│   ├── schemas.py                 # Pydantic v2 schemas backed by schema.RANGES
-│   └── compare_metrics.py         # Tamper-resistant CI metric comparison gate
+│   ├── schema.py                    # Single-source data contract (features, classes, RANGES)
+│   ├── validate.py                  # Shared validator & `model-validate` CLI
+│   ├── preprocessing.py             # Leak-free train_only IQR filtering & splits
+│   ├── model.py                     # Scikit-learn pipeline factory
+│   ├── train.py                     # DVC + MLflow training entrypoint (logs data_path & data_md5)
+│   ├── pipeline.py                  # Modular stage CLI used by Airflow & FastAPI
+│   ├── api.py                       # FastAPI app (lifespan, /metrics, /predict, /pipeline/run)
+│   ├── metrics.py                   # Low-cardinality Prometheus Counter, Gauge & Histograms
+│   ├── inference_logs.py            # Non-blocking queue + background batch JSONL uploader to MinIO
+│   ├── drift.py                     # Champion-referenced Evidently AI data/prediction & concept drift CLI
+│   ├── alerting.py                  # Multi-channel webhook / Telegram / JSONL immediate alerting
+│   ├── idempotency.py               # Multi-worker SQLite WAL Idempotency-Key store
+│   ├── schemas.py                   # Pydantic v2 schemas backed by schema.RANGES + order_id
+│   └── compare_metrics.py           # Tamper-resistant CI metric comparison gate
 ├── tests/
-│   ├── test_validate.py           # Data contract tests across CLI, Airflow, and FastAPI
-│   ├── test_api.py                # Lifespan, inference, pipeline & idempotency tests
-│   └── test_compare_metrics.py    # Quality gate & config tamper-protection tests
+│   ├── test_validate.py             # Data contract tests across CLI, Airflow, and FastAPI
+│   ├── test_api.py                  # Lifespan, inference, pipeline & idempotency tests
+│   ├── test_compare_metrics.py      # Quality gate & config tamper-protection tests
+│   ├── test_inference_and_drift.py  # Async JSONL logger, MD5 verification, Evidently & concept drift tests
+│   └── test_drift_dag_and_alerting.py # Airflow DAG structure, branching & live HTTP webhook alerting tests
 ├── Dockerfile.mlflow
 ├── Dockerfile.pipeline
 ├── Dockerfile.api
