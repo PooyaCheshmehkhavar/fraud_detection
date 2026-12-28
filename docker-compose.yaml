@@ -12,6 +12,14 @@ x-airflow: &airflow
     AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-db:5432/airflow
     AIRFLOW_CONN_MINIO_LANDING: '{"conn_type": "aws", "login": "${MINIO_PIPELINE_USER}", "password": "${MINIO_PIPELINE_PASSWORD}", "extra": {"endpoint_url": "http://minio:9000"}}'
+    MINIO_MONITOR_USER: ${MINIO_MONITOR_USER:-drift-monitor}
+    MINIO_MONITOR_PASSWORD: ${MINIO_MONITOR_PASSWORD:-}
+    DRIFT_MLFLOW_URI: http://mlflow:5000
+    DRIFT_MINIO_ENDPOINT: http://minio:9000
+    DRIFT_ALERT_WEBHOOK_URL: ${DRIFT_ALERT_WEBHOOK_URL:-}
+    ALERT_TELEGRAM_BOT_TOKEN: ${ALERT_TELEGRAM_BOT_TOKEN:-}
+    ALERT_TELEGRAM_CHAT_ID: ${ALERT_TELEGRAM_CHAT_ID:-}
+    DRIFT_ALERT_AUDIT_LOG: /pipeline-data/alerts/drift-alerts.jsonl
   volumes:
     - ./dags:/opt/airflow/dags
     - airflow-logs:/opt/airflow/logs

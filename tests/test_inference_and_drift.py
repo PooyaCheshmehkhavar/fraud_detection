@@ -423,19 +423,42 @@ def test_champion_evidently_drift_check_no_drift_and_drifted(tmp_path: Path) -> 
         Body="".join(json.dumps(r) + "\n" for r in clean_records).encode("utf-8"),
     )
 
+    # Case 0: Below default 500-record minimum -> skipped cleanly with status=insufficient_data & alert=False
+    insufficient_summary = run_champion_drift_check(
+        mlflow_client,
+        s3,
+        day="2026-10-05",
+        pipeline=pipeline,
+        feature_columns=feat_cols,
+        output_dir=tmp_path / "out_insufficient",
+    )
+    assert insufficient_summary["status"] == "insufficient_data"
+    assert insufficient_summary["alert"] is False
+    assert insufficient_summary["champion_day_records"] == 150
+    assert insufficient_summary["min_daily_records"] == 500
+    assert insufficient_summary["evidently"] is None
+
+    # Case 1: Clean in-distribution sample meeting min_records + no-drift control check -> NO alert
     clean_summary = run_champion_drift_check(
         mlflow_client,
         s3,
         day="2026-10-05",
         pipeline=pipeline,
         feature_columns=feat_cols,
+        min_records=150,
+        run_control=True,
         output_dir=tmp_path / "out1",
     )
+    assert clean_summary["status"] == "ok"
     assert clean_summary["filtered_out_other_versions"] == 5
     assert clean_summary["champion_day_records"] == 150
+    assert clean_summary["drift_share_threshold"] == 0.3
+    assert clean_summary["control_experiment"]["passed"] is True
+    assert clean_summary["control_experiment"]["dataset_drift"] is False
+    assert clean_summary["control_experiment"]["prediction_drift"] is False
     assert clean_summary["alert"] is False
-    assert clean_summary["evidently"]["dataset_drift_detected"] is False
-    assert clean_summary["evidently"]["prediction_drift_detected"] is False
+    assert clean_summary["evidently"]["dataset_drift"] is False
+    assert clean_summary["evidently"]["prediction_drift"] is False
     assert Path(clean_summary["artifacts"]["local_html"]).is_file()
     assert Path(clean_summary["artifacts"]["local_json"]).is_file()
 
@@ -473,11 +496,13 @@ def test_champion_evidently_drift_check_no_drift_and_drifted(tmp_path: Path) -> 
         day="2026-10-06",
         pipeline=pipeline,
         feature_columns=feat_cols,
+        min_records=150,
         output_dir=tmp_path / "out2",
     )
+    assert drifted_summary["status"] == "drift"
     assert drifted_summary["alert"] is True
-    assert drifted_summary["evidently"]["dataset_drift_detected"] is True
-    assert drifted_summary["evidently"]["drifted_columns_share"] >= 0.5
+    assert drifted_summary["evidently"]["dataset_drift"] is True
+    assert drifted_summary["evidently"]["drifted_columns_share"] >= 0.3
     assert Path(drifted_summary["artifacts"]["local_html"]).is_file()
     assert Path(drifted_summary["artifacts"]["local_json"]).is_file()
 
@@ -491,5 +516,5 @@ def test_champion_evidently_drift_check_no_drift_and_drifted(tmp_path: Path) -> 
         categorical=[],
     )
     direct_summary = summarize_evidently_snapshot(direct)
-    assert direct_summary["dataset_drift_detected"] is True
-    assert direct_summary["prediction_drift_detected"] is True
+    assert direct_summary["dataset_drift"] is True
+    assert direct_summary["prediction_drift"] is True

@@ -47,7 +47,8 @@ NUMERIC_FEATURES: list[str] = list(FEATURE_COLUMNS)
 CATEGORICAL_FEATURES: list[str] = []
 
 P_VALUE = 0.05
-DRIFT_SHARE = 0.5
+DRIFT_SHARE = 0.3
+MIN_DAILY_RECORDS = 500
 PSI_WARN_THRESHOLD = 0.10
 PSI_DRIFT_THRESHOLD = 0.20
 EPS = 1e-6
@@ -293,6 +294,8 @@ def summarize_evidently_snapshot(
 
     drifted_features = sorted(set(drifted_features))
     return {
+        "dataset_drift": dataset_drift_detected,
+        "prediction_drift": prediction_drift_detected,
         "dataset_drift_detected": dataset_drift_detected,
         "drifted_columns_count": drifted_count,
         "drifted_columns_share": drifted_share,
@@ -576,6 +579,57 @@ def load_outcomes(
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
+def run_control_experiment(
+    reference_scored: pd.DataFrame,
+    numeric: list[str],
+    categorical: list[str],
+    *,
+    sample_size: int = MIN_DAILY_RECORDS,
+    prediction_col: str = PREDICTION,
+    p_value: float = P_VALUE,
+    drift_share: float = DRIFT_SHARE,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Negative-control experiment on clean no-drift data drawn from the reference distribution.
+
+    Splits the reference dataset into a disjoint control sample and reference baseline and
+    verifies that neither ``dataset_drift`` (>=30% drifted features) nor ``prediction_drift``
+    triggers a false positive.
+    """
+    n_total = len(reference_scored)
+    if n_total < 2:
+        raise ValueError("Reference dataset has too few rows to run a control experiment.")
+
+    effective_n = min(sample_size, max(1, n_total // 2))
+    shuffled = reference_scored.sample(frac=1.0, random_state=random_state).reset_index(drop=True)
+    control_current = shuffled.iloc[:effective_n].reset_index(drop=True)
+    control_reference = shuffled.iloc[effective_n:].reset_index(drop=True)
+
+    snapshot = drift_report(
+        control_reference,
+        control_current,
+        numeric=numeric,
+        categorical=categorical,
+        prediction_col=prediction_col,
+        p_value=p_value,
+        drift_share=drift_share,
+    )
+    ev = summarize_evidently_snapshot(snapshot, prediction_col=prediction_col)
+    passed = not (ev["dataset_drift"] or ev["prediction_drift"])
+    return {
+        "passed": passed,
+        "control_reference_rows": len(control_reference),
+        "control_sample_rows": len(control_current),
+        "p_value_threshold": p_value,
+        "drift_share_threshold": drift_share,
+        "dataset_drift": ev["dataset_drift"],
+        "prediction_drift": ev["prediction_drift"],
+        "drifted_columns_count": ev["drifted_columns_count"],
+        "drifted_columns_share": ev["drifted_columns_share"],
+        "prediction_p_value": ev["prediction_p_value"],
+    }
+
+
 def run_champion_drift_check(
     mlflow_client: Any,
     s3: Any,
@@ -590,6 +644,8 @@ def run_champion_drift_check(
     output_dir: Path | None = None,
     p_value: float = P_VALUE,
     drift_share: float = DRIFT_SHARE,
+    min_records: int = MIN_DAILY_RECORDS,
+    run_control: bool = False,
     min_recall_fraud: float = 0.70,
     min_f1_fraud: float = 0.70,
     min_matched_orders: int = 5,
@@ -633,6 +689,74 @@ def run_champion_drift_check(
         c for c in CATEGORICAL_FEATURES if c in reference_scored.columns and c in current.columns
     ]
 
+    prefix = f"drift-reports/date={day}/model_version={champ_version}"
+    summary_key = f"{prefix}/summary-{day}.json"
+
+    # Guardrail: require at least ``min_records`` daily champion records before statistical tests.
+    if len(current) < min_records:
+        summary: dict[str, Any] = {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "status": "insufficient_data",
+            "day": day,
+            "model_name": model_name,
+            "champion_version": champ_version,
+            "champion_run_id": str(version.run_id),
+            "reference_key": f"s3://{landing_bucket}/{ref_key}",
+            "reference_rows": len(reference_scored),
+            "total_day_records": len(live_all),
+            "champion_day_records": len(current),
+            "min_daily_records": min_records,
+            "filtered_out_other_versions": len(live_all) - len(current),
+            "drift_share_threshold": drift_share,
+            "p_value_threshold": p_value,
+            "alert": False,
+            "skipped_reason": (
+                f"Only {len(current)} champion records on {day} (minimum required: {min_records})."
+            ),
+            "control_experiment": None,
+            "evidently": None,
+            "concept_drift": None,
+            "artifacts": {
+                "s3_html": None,
+                "s3_json": None,
+                "s3_summary": f"s3://{logs_bucket}/{summary_key}" if upload else None,
+                "local_html": None,
+                "local_json": None,
+                "local_summary": None,
+            },
+        }
+        if output_dir is not None:
+            out_dir = Path(output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            local_summary = out_dir / f"summary-{day}-v{champ_version}.json"
+            summary["artifacts"]["local_summary"] = str(local_summary.resolve())
+            local_summary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if upload:
+            s3.put_object(
+                Bucket=logs_bucket,
+                Key=summary_key,
+                Body=json.dumps(summary, indent=2).encode("utf-8"),
+                ContentType="application/json",
+            )
+        return summary
+
+    control_result: dict[str, Any] | None = None
+    if run_control:
+        control_result = run_control_experiment(
+            reference_scored,
+            numeric=numeric,
+            categorical=categorical,
+            sample_size=min_records,
+            prediction_col=PREDICTION,
+            p_value=p_value,
+            drift_share=drift_share,
+        )
+        if not control_result["passed"]:
+            raise RuntimeError(
+                "No-drift control experiment failed (false positive detected on reference split): "
+                f"{json.dumps(control_result)}"
+            )
+
     snapshot = drift_report(
         reference_scored,
         current,
@@ -656,18 +780,17 @@ def run_champion_drift_check(
     )
 
     alert = bool(
-        evidently_summary["dataset_drift_detected"]
-        or evidently_summary["prediction_drift_detected"]
+        evidently_summary["dataset_drift"]
+        or evidently_summary["prediction_drift"]
         or concept_drift["status"] == "drift"
     )
 
-    prefix = f"drift-reports/date={day}/model_version={champ_version}"
     html_key = f"{prefix}/evidently-{day}.html"
     json_key = f"{prefix}/evidently-{day}.json"
-    summary_key = f"{prefix}/summary-{day}.json"
 
-    summary: dict[str, Any] = {
+    summary = {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "status": "drift" if alert else "ok",
         "day": day,
         "model_name": model_name,
         "champion_version": champ_version,
@@ -676,8 +799,12 @@ def run_champion_drift_check(
         "reference_rows": len(reference_scored),
         "total_day_records": len(live_all),
         "champion_day_records": len(current),
+        "min_daily_records": min_records,
         "filtered_out_other_versions": len(live_all) - len(current),
+        "drift_share_threshold": drift_share,
+        "p_value_threshold": p_value,
         "alert": alert,
+        "control_experiment": control_result,
         "evidently": evidently_summary,
         "concept_drift": concept_drift,
         "artifacts": {
@@ -903,6 +1030,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--p-value", type=float, default=P_VALUE)
     parser.add_argument("--drift-share", type=float, default=DRIFT_SHARE)
+    parser.add_argument(
+        "--min-records",
+        type=int,
+        default=MIN_DAILY_RECORDS,
+        help="Minimum daily champion records required before running statistical drift tests.",
+    )
+    parser.add_argument(
+        "--control-check",
+        action="store_true",
+        help="Run a no-drift negative-control check on a reference split before evaluating live data.",
+    )
     parser.add_argument("--min-recall", type=float, default=0.70)
     parser.add_argument("--min-f1", type=float, default=0.70)
     parser.add_argument("--min-matched", type=int, default=5)
@@ -934,6 +1072,8 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=args.output_dir,
             p_value=args.p_value,
             drift_share=args.drift_share,
+            min_records=args.min_records,
+            run_control=args.control_check,
             min_recall_fraud=args.min_recall,
             min_f1_fraud=args.min_f1,
             min_matched_orders=args.min_matched,
